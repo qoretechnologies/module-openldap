@@ -43,6 +43,10 @@
 
     @subsection openldap_rel20_fixes Bug Fixes
 
+    - The module loads with any patch release of the OpenLDAP release series that it was built with (ex: built with
+      OpenLDAP 2.6.8, it loads with 2.6.13); before, an operating system update of the OpenLDAP library made the module
+      fail to load with a library vendor version mismatch error until it was rebuilt; a library from another release
+      series (ex: 2.7) is still rejected
     - The module loads and works when another module that exports <tt>ldap_*</tt> or <tt>ber_*</tt> symbols (the
       \c oracle module's Oracle client library) was loaded before it: with RTLD_DEEPBIND available (glibc) it binds its
       own libldap and liblber instead of the symbols of the global scope
