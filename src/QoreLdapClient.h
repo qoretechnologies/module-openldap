@@ -4,7 +4,7 @@
 
     Qore Programming Language
 
-    Copyright 2012 - 2018 Qore Technologies, s.r.o.
+    Copyright 2012 - 2026 Qore Technologies, s.r.o.
 
     This library is free software; you can redistribute it and/or
     modify it under the terms of the GNU Lesser General Public
@@ -387,8 +387,16 @@ public:
         if (strcmp(apiInfo.ldapai_vendor_name, LDAP_VENDOR_NAME))
             return new QoreStringNodeMaker("cannot load the openldap module due to a library vendor name mismatch; module was compiled with a library from '%s' but the library is now running with a library from '%s'", LDAP_VENDOR_NAME, apiInfo.ldapai_vendor_name);
 
-        if (apiInfo.ldapai_vendor_version != LDAP_VENDOR_VERSION)
-            return new QoreStringNodeMaker("cannot load the openldap module due to a library vendor version mismatch; module was compiled with API vendor version %d but the library provides API vendor version %d", LDAP_VENDOR_VERSION, apiInfo.ldapai_vendor_version);
+        // OpenLDAP keeps the library's ABI within a release series (major.minor: the vendor version is
+        // major * 10000 + minor * 100 + patch), so a patch release of the library that the module was built with is
+        // accepted; a library from another release series is not
+        if (apiInfo.ldapai_vendor_version / 100 != LDAP_VENDOR_VERSION / 100) {
+            return new QoreStringNodeMaker("cannot load the openldap module due to a library vendor version "
+                "mismatch; module was compiled with OpenLDAP %d.%d (API vendor version %d) but the library provides "
+                "OpenLDAP %d.%d (API vendor version %d)", LDAP_VENDOR_VERSION / 10000, (LDAP_VENDOR_VERSION / 100) % 100,
+                LDAP_VENDOR_VERSION, apiInfo.ldapai_vendor_version / 10000,
+                (apiInfo.ldapai_vendor_version / 100) % 100, apiInfo.ldapai_vendor_version);
+        }
 
         return 0;
     }

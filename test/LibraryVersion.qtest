@@ -1,0 +1,223 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%new-style
+%require-types
+%strict-args
+%enable-all-warnings
+
+%requires qore >= 1.12.4
+%requires QUnit
+%requires FsUtil
+
+%exec-class LibraryVersionTest
+
+#! The module loads with any patch release of the OpenLDAP release series that it was built with
+/** OpenLDAP keeps the ABI of libldap within a release series (major.minor), and distributions update the library
+    with patch releases (RHEL 9: 2.6.8 to 2.6.13); the module refused to load after such an update because it required
+    the exact vendor version that it was built with.
+
+    The test runs the module in a child process with a stub library that is found as libldap (through
+    LD_LIBRARY_PATH) and that depends on the real library: its ldap_get_option() calls the real one, then replaces the
+    vendor version that LDAP_OPT_API_INFO returns with the value of the QORE_TEST_LDAP_VENDOR_VERSION environment
+    variable.  The other functions of the library are the real library's.
+*/
+class LibraryVersionTest inherits QUnit::Test {
+    private {
+        string qore_bin;
+
+        #! the directory of the stub library, or NOTHING if it could not be built (the reason is in @ref skip_reason)
+        *string stub_dir;
+        string skip_reason;
+
+        #! the vendor version of the library that the module runs with
+        int vendor_version;
+
+        #! the work directory of the stub library, removed by globalTearDown()
+        *TmpDir work;
+
+        #! the stub library: reports the vendor version given in the environment
+        const StubSource = "#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <ldap.h>
+
+int ldap_get_option(LDAP* ld, int option, void* outvalue) {
+    int (*real)(LDAP*, int, void*) = (int (*)(LDAP*, int, void*))dlsym(RTLD_NEXT, \"ldap_get_option\");
+    if (!real) {
+        return LDAP_OTHER;
+    }
+    int rc = real(ld, option, outvalue);
+    if (rc == LDAP_OPT_SUCCESS && option == LDAP_OPT_API_INFO) {
+        const char* v = getenv(\"QORE_TEST_LDAP_VENDOR_VERSION\");
+        if (v) {
+            ((LDAPAPIInfo*)outvalue)->ldapai_vendor_version = atoi(v);
+        }
+    }
+    return rc;
+}
+";
+
+        #! the child script: loads the module and prints the vendor version of the library, or the load error
+        const ChildScript = "%new-style
+try {
+    load_module(\"openldap\");
+    printf(\"loaded %d\\n\", call_static_method(\"Qore::OpenLdap::LdapClient\", \"getInfo\").VendorVersion);
+} catch (hash<ExceptionInfo> ex) {
+    printf(\"%s: %s\\n\", ex.err, ex.desc);
+}
+";
+
+        #! prints the path of the libldap that the process has mapped after loading the module
+        const MapsScript = "%new-style
+load_module(\"openldap\");
+call_static_method(\"Qore::OpenLdap::LdapClient\", \"getInfo\");
+foreach string line in (File::readTextFile(\"/proc/self/maps\").split(\"\\n\")) {
+    *string path = (line =~ x/(\\/\\S*\\/libldap[-_.][^\\/\\s]*)$/)[0];
+    if (path) {
+        printf(\"%s\\n\", path);
+        break;
+    }
+}
+";
+    }
+
+    constructor() : QUnit::Test("LibraryVersionTest", "1.0", \ARGV) {
+        qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
+        addTestCase("a patch release of the library's release series is accepted", \testPatchRelease());
+        addTestCase("a library from another release series is rejected", \testOtherSeries());
+        set_return_value(main());
+    }
+
+    globalSetUp() {
+        string out = runChild(ChildScript);
+        if (*string v = (out =~ x/^loaded ([0-9]+)$/)[0]) {
+            vendor_version = v.toInt();
+        } else {
+            skip_reason = "the module does not load without the stub library: " + out;
+            return;
+        }
+        if (PlatformOS != "Linux") {
+            skip_reason = "the stub library needs /proc and ELF shared libraries";
+            return;
+        }
+        buildStub();
+    }
+
+    private string runChild(string script, *int vendor) {
+        TmpDir tmp("qore-openldap-version-child-");
+        string path = tmp.path + DirSep + "child.q";
+        File f();
+        f.open2(path, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(script);
+        f.close();
+        string env = "";
+        if (exists vendor) {
+            env = sprintf("LD_LIBRARY_PATH=%s${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} QORE_TEST_LDAP_VENDOR_VERSION=%d ",
+                stub_dir, vendor);
+        }
+        return trim(backquote(sprintf("%s%s -b %s 2>&1", env, qore_bin, path)));
+    }
+
+    #! builds the stub library as the soname of the real library in a directory that is removed at exit
+    private buildStub() {
+        string real = runChild(MapsScript);
+        if (!real.val() || !is_file(real)) {
+            skip_reason = "cannot find the libldap that the module uses: " + real;
+            return;
+        }
+        string soname = (backquote(sprintf("readelf -d %s 2>/dev/null", real)) =~ x/Library soname: \[([^\]]+)\]/)[0]
+            ?? "";
+        if (!soname.val()) {
+            skip_reason = sprintf("cannot read the soname of %y", real);
+            return;
+        }
+
+        work = new TmpDir("qore-openldap-version-");
+        string dir = work.path;
+
+        File f();
+        # the placeholder library whose soname is the real library's path, so the stub depends on the real library
+        string ph_src = dir + DirSep + "placeholder.c";
+        f.open2(ph_src, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write("int qore_openldap_test_placeholder;\n");
+        f.close();
+        string ph = dir + DirSep + "libplaceholder.so";
+        string cc = ENV.CC ?? "cc";
+        string out = backquote(sprintf("%s -shared -fPIC -Wl,-soname,%s -o %s %s 2>&1", cc, real, ph, ph_src));
+        if (!is_file(ph)) {
+            skip_reason = "cannot compile the placeholder library: " + out;
+            return;
+        }
+
+        string src = dir + DirSep + "stub.c";
+        f.open2(src, O_CREAT | O_WRONLY | O_TRUNC);
+        f.write(StubSource);
+        f.close();
+        string libdir = dir + DirSep + "lib";
+        mkdir(libdir);
+        string stub = libdir + DirSep + soname;
+        out = backquote(sprintf("%s -shared -fPIC -Wl,-soname,libqore-openldap-test-stub.so -o %s %s "
+            "-Wl,--no-as-needed %s -ldl 2>&1", cc, stub, src, ph));
+        if (!is_file(stub)) {
+            skip_reason = "cannot compile the stub library: " + out;
+            return;
+        }
+        # the placeholder is not needed at runtime: the stub depends on the real library by its path
+        unlink(ph);
+
+        stub_dir = libdir;
+    }
+
+    globalTearDown() {
+        # removes the directory
+        remove work;
+    }
+
+    private checkStub() {
+        if (!stub_dir) {
+            testSkip(skip_reason);
+        }
+    }
+
+    #! returns the vendor version of the given release
+    private static int version(int major, int minor, int patch) {
+        return major * 10000 + minor * 100 + patch;
+    }
+
+    testPatchRelease() {
+        checkStub();
+        int major = vendor_version / 10000;
+        int minor = (vendor_version / 100) % 100;
+        foreach int patch in ((0, 1, 99)) {
+            int v = version(major, minor, patch);
+            assertEq(sprintf("loaded %d", v), runChild(ChildScript, v),
+                sprintf("the module loads with OpenLDAP %d.%d.%d", major, minor, patch));
+        }
+    }
+
+    testOtherSeries() {
+        checkStub();
+        int major = vendor_version / 10000;
+        int minor = (vendor_version / 100) % 100;
+        int patch = vendor_version % 100;
+        list<list<int>> others = (
+            (major, minor + 1, patch),
+            (major + 1, minor, patch),
+        );
+        if (minor) {
+            push others, (major, minor - 1, patch);
+        }
+        foreach list<int> other in (others) {
+            int v = version(other[0], other[1], other[2]);
+            string out = runChild(ChildScript, v);
+            assertRegex("^(LOAD-MODULE-ERROR|MODULE-INIT-ERROR): .*library vendor version mismatch", out,
+                sprintf("the module does not load with OpenLDAP %d.%d.%d", other[0], other[1], other[2]));
+            assertRegex(sprintf("compiled with OpenLDAP %d\\.%d .*the library provides OpenLDAP %d\\.%d \\(API "
+                "vendor version %d\\)", major, minor, other[0], other[1], v), out,
+                "the error names both release series");
+        }
+    }
+}

@@ -42,5 +42,6 @@ chown -R qore:qore ${MODULE_SRC_DIR}
 
 # run the tests
 export QORE_MODULE_DIR=${MODULE_SRC_DIR}/qlib:${QORE_MODULE_DIR}
-cd ${MODULE_SRC_DIR}
-# ...
+cd ${MODULE_SRC_DIR}/test
+# no LDAP server is needed: the module loads with any patch release of its OpenLDAP release series
+su -c "qore LibraryVersion.qtest -v" qore

@@ -112,6 +112,12 @@ ldap.del("uid=test,ou=people,dc=example,dc=com");
 
     @section openldap_release_notes Release Notes
 
+    @subsection openldap_rel124 openldap Module 1.2.4
+    - the module loads with any patch release of the OpenLDAP release series that it was built with (ex: built with
+      OpenLDAP 2.6.8, it loads with 2.6.13); before, an operating system update of the OpenLDAP library made the
+      module fail to load with a library vendor version mismatch error until it was rebuilt; a library from another
+      release series (ex: 2.7) is still rejected
+
     @subsection openldap_rel123 openldap Module 1.2.3
     - fixed compiling with \c qpp from %Qore 1.12.4+
 
