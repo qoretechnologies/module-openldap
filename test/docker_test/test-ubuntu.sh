@@ -108,6 +108,8 @@ QORE_BIN=$(which qore)
 su -c "${QORE_BIN} openldap.qtest -v" qore
 # no LDAP server is needed: loads the modules in a Program restricted like a Qorus interface
 su -c "${QORE_BIN} RestrictedProgramLoad.qtest -v" qore
+# no LDAP server is needed: the module loads with any patch release of its OpenLDAP release series
+su -c "${QORE_BIN} LibraryVersion.qtest -v" qore
 
 # ... and they still do once the tests have run
 ${MODULE_SRC_DIR}/test/docker_test/check-loaded-modules.sh ${MODULE_SRC_DIR}/build
