@@ -67,6 +67,8 @@ qore --enable-debug openldap.qtest -v
 TEST_RESULT=$?
 # loads the modules in a Program restricted like a Qorus interface (needs no LDAP server)
 qore --enable-debug RestrictedProgramLoad.qtest -v || TEST_RESULT=1
+# the module loads with any patch release of its OpenLDAP release series (needs no LDAP server)
+qore --enable-debug LibraryVersion.qtest -v || TEST_RESULT=1
 
 # Cleanup Docker container if requested
 if [ $USE_DOCKER -eq 1 ] && [ $CLEANUP -eq 1 ]; then
