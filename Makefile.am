@@ -24,6 +24,14 @@ usermod_DATA = $(USER_MODULES)
 ACLOCAL_AMFLAGS=-I m4
 
 if COND_DOXYGEN
+
+# Doxygen 1.17 introduced graph batching. Render one graph per dot process to keep
+# graph_legend.svg reproducible with older Graphviz (qore#9535).
+DOXYGEN_DOT_BATCH = if version=$$("$(DOXYGEN_CMD)" --version 2>/dev/null); then \
+    printf '%s\n' "$$version" | $(AWK) -F. 'NR == 1 && $$1 ~ /^[[:space:]]*[0-9]/ && \
+        ($$1 + 0 > 1 || ($$1 + 0 == 1 && $$2 + 0 >= 17)) { print "DOT_BATCH_SIZE = 1" }' >> $@; \
+    fi
+
 DOX = openldap
 DOXYGEN_OUTPUT=docs/openldap/html
 DOXYFILES = docs/doxyfile docs/mainpage.doxygen
@@ -39,8 +47,9 @@ docs/openldap/html: $(DOXYFILES)
 docs/mainpage.doxygen: docs/mainpage.doxygen.tmpl
 	$(QDX) -d $< $@
 
-docs/doxyfile: docs/doxyfile.tmpl
+docs/doxyfile: docs/doxyfile.tmpl Makefile
 	sed -e s/__VERSION__/${VERSION}/ -e s:__USERMODDIR__:${usermoddir}: $< > $@
+	$(DOXYGEN_DOT_BATCH)
 
 doxygen-doc: $(DOXYGEN_OUTPUT)
 
