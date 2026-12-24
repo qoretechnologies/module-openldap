@@ -91,11 +91,11 @@
 
     @section openldap_installation Installation Notes
 
-    If you intend to use the <i>oracle</i> module along with <i>openldap</i>
-    on Linux, you will probably encounter
-    <a href="https://github.com/qoretechnologies/qore/issues/1043">issue 1043</a>.
-    There is currently no generic solution, but a @c LD_PRELOAD work-around
-    is available.
+    On Linux the default CMake build isolates the OpenLDAP libraries from the Oracle client. You can load
+    @c oracle and @c openldap in either order. On glibc the module uses @c RTLD_DEEPBIND. On musl it links
+    private copies of @c libldap.a and @c liblber.a from the OpenLDAP development package. Rebuild the module
+    after updating those archives to pick up library fixes. Setting @c QORE_OPENLDAP_ISOLATE=OFF disables
+    isolation and can make module loading depend on load order.
 
     @section openldap_quicklinks Quick Links
 

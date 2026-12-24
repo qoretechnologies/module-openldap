@@ -139,6 +139,8 @@ su -c "${QORE_BIN} openldap.qtest -v" qore
 su -c "${QORE_BIN} RestrictedProgramLoad.qtest -v" qore
 # no LDAP server is needed: the module loads with any patch release of its OpenLDAP release series
 su -c "${QORE_BIN} LibraryVersion.qtest -v" qore
+su -c "${QORE_BIN} LibldapIsolation.qtest -v" qore
+su -c "QORE_BIN=${QORE_BIN} sh oracle-load-order.sh" qore
 
 # ... and they still do once the tests have run
 ${MODULE_SRC_DIR}/test/docker_test/check-loaded-modules.sh ${MODULE_SRC_DIR}/build

@@ -21,7 +21,7 @@
     LD_PRELOAD, which places it ahead of libldap in the global scope exactly as the Oracle library is.  The module
     is loaded, and used (the constructor of the client calls libldap, which calls liblber), in a child process.
 
-    The isolation uses RTLD_DEEPBIND, which only glibc has: the test is skipped elsewhere.
+    Linux builds isolate both the module and the internal calls of libldap and liblber.
 */
 class LibldapIsolationTest inherits QUnit::Test {
     private {
@@ -56,18 +56,9 @@ try {
         set_return_value(main());
     }
 
-    #! returns True if the platform's loader has RTLD_DEEPBIND (glibc)
-    private bool hasDeepBind() {
-        if (PlatformOS != "Linux") {
-            return False;
-        }
-        string out = backquote("ldd --version 2>&1");
-        return out !~ /musl/i && out =~ /GNU libc|GLIBC/i;
-    }
-
     testForeignSymbols() {
-        if (!hasDeepBind()) {
-            testSkip("the platform has no RTLD_DEEPBIND");
+        if (PlatformOS != "Linux") {
+            testSkip("the stub uses LD_PRELOAD on Linux");
         }
         TmpDir tmp("qore-openldap-isolation-");
         string src = tmp.path + DirSep + "stub.c";
