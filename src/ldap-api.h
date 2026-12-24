@@ -33,9 +33,8 @@
     With QORE_OPENLDAP_ISOLATE (glibc: RTLD_DEEPBIND) the module is not linked with libldap; it opens libldap itself
     with RTLD_LOCAL | RTLD_DEEPBIND, so that the library's own references resolve to itself and its dependencies
     first, and calls it through the pointers that qore_openldap_load() resolves from that handle.  The names of the
-    functions below are macros for those pointers in the module's code.  Without it (macOS, whose two-level
-    namespaces do not have the problem; musl, which has no RTLD_DEEPBIND), the module is linked with libldap as
-    before and calls it directly.
+    functions below are macros for those pointers in the module's code.  On musl the CMake build links private copies of both archives
+    so that even calls within libldap and liblber stay local (#9976). macOS uses two-level namespaces.
 */
 
 #ifdef QORE_OPENLDAP_ISOLATE

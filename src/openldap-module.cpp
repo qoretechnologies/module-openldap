@@ -23,6 +23,16 @@
 
 #include "QoreLdapClient.h"
 
+#ifdef QORE_OPENLDAP_PRIVATE_ARCHIVES
+// Alpine's archives use direct, non-PIC references to stderr. Give them a hidden copy of musl's
+// constant FILE pointer, initialized from libc via the linker's --wrap alias (#9976).
+#include <cstdio>
+extern "C" {
+    extern FILE* const __real_stderr;
+    __attribute__((visibility("hidden"))) FILE* __wrap_stderr = __real_stderr;
+}
+#endif
+
 static void openldap_module_init(QoreModuleInitContext& ctx, ExceptionSink& xsink);
 static void openldap_module_ns_init(QoreNamespace* rns, QoreNamespace* qns, ExceptionSink& xsink);
 static void openldap_module_delete();

@@ -61,7 +61,7 @@ message(STATUS "found lib ${OpenLDAP_LIB_R}")
 # Bind libldap in isolation where the platform has RTLD_DEEPBIND (glibc): another module's library, loaded by the
 # global scope that Qore loads modules into, can export symbols with the names of libldap's and win over them (Oracle's
 # libclntsh exports ldap_* and ber_*; #1043).  See src/ldap-api.h.
-option(QORE_OPENLDAP_ISOLATE "Open libldap with RTLD_DEEPBIND instead of linking it (where available)" ON)
+option(QORE_OPENLDAP_ISOLATE "Isolate LDAP and BER symbols on Linux" ON)
 set(QORE_OPENLDAP_LINK_LIBS ${OpenLDAP_LIB_R})
 if (QORE_OPENLDAP_ISOLATE)
     include(CheckCXXSourceCompiles)
@@ -92,6 +92,25 @@ if (QORE_OPENLDAP_ISOLATE)
         add_definitions(-DQORE_OPENLDAP_ISOLATE "-DQORE_OPENLDAP_DLOPEN_NAMES=${_ldap_names_str}")
         set(QORE_OPENLDAP_LINK_LIBS ${CMAKE_DL_LIBS})
         message(STATUS "OpenLDAP is bound in isolation (RTLD_DEEPBIND), opened as: ${_ldap_names_str}")
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # musl has no deep binding. dlsym(handle) selects the right entry points but libldap's own
+        # ldap_* and ber_* relocations would still bind to a previously loaded Oracle client (#9976).
+        # Keep both archives private so neither load order can interpose the other's calls.
+        get_filename_component(_ldap_dir "${OpenLDAP_LIB_R}" DIRECTORY)
+        find_file(_ldap_archive NAMES libldap_r.a libldap.a PATHS "${_ldap_dir}" NO_DEFAULT_PATH)
+        find_file(_lber_archive NAMES liblber.a PATHS "${_ldap_dir}" NO_DEFAULT_PATH)
+        if (NOT _ldap_archive OR NOT _lber_archive)
+            message(FATAL_ERROR "OpenLDAP isolation without RTLD_DEEPBIND needs libldap.a and liblber.a")
+        endif()
+        find_package(PkgConfig REQUIRED)
+        pkg_check_modules(_ldap_pc REQUIRED ldap)
+        set(_ldap_deps ${_ldap_pc_STATIC_LIBRARIES})
+        list(REMOVE_ITEM _ldap_deps ldap ldap_r lber)
+        get_filename_component(_ldap_name "${_ldap_archive}" NAME)
+        set(QORE_OPENLDAP_LINK_LIBS "${_ldap_archive}" "${_lber_archive}" ${_ldap_deps}
+            "-Wl,--exclude-libs,${_ldap_name}:liblber.a" "-Wl,--wrap=stderr")
+        add_definitions(-DQORE_OPENLDAP_PRIVATE_ARCHIVES)
+        message(STATUS "OpenLDAP is bound in isolation (private LDAP and BER archives)")
     else()
         message(STATUS "OpenLDAP is linked directly (no RTLD_DEEPBIND)")
     endif()

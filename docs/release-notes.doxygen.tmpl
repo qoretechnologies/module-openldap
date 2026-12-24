@@ -51,6 +51,8 @@
       \c oracle module's Oracle client library) was loaded before it: with RTLD_DEEPBIND available (glibc) it binds its
       own libldap and liblber instead of the symbols of the global scope
       (<a href="https://github.com/qoretechnologies/qore/issues/1043">issue 1043</a>)
+    - The default CMake build on musl now keeps LDAP and BER calls local even when @c oracle loads first
+      (see @ref openldap_installation and <a href="https://github.com/qoretechnologies/qore/issues/9976">issue 9976</a>)
     - Fixed a crash when passing multi-valued attributes to @ref OpenLdap::LdapClient::add() "LdapClient::add()" or
       @ref OpenLdap::LdapClient::modify() "LdapClient::modify()"
     - Fixed @ref OpenLdap::LdapClient::copy() "LdapClient::copy()" failing to authenticate the copied connection
