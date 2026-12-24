@@ -274,8 +274,9 @@ const DefaultTimeout = 60s;
     @ref OpenLdap::LdapClient::getUri() "getUri()" and @ref OpenLdap::LdapClient::isSecure() "isSecure()" make no
     connection and are not refused.  Without a sandbox, inside a system-policy capability of trusted code, and through
     a policy barrier (\c SandboxManager::callWithSystemPolicy()) whose code was created before the restricted caller
-    ran, nothing is refused; a barrier masks the caller's policy but not provenance, so a client or closure created
-    while serving the restricted caller keeps that caller's policy and is refused even inside a barrier.
+    ran, nothing is refused; a barrier masks the caller's policy but not provenance, so a closure created while
+    serving the restricted caller, and a client that it creates, keep that caller's policy and are refused even
+    inside a barrier.
  */
 qclass LdapClient [arg=QoreLdapClient* ldap; dom=NETWORK; ns=OpenLdap; flags=final];
 
