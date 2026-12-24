@@ -73,6 +73,8 @@ qore --enable-debug SearchResult.qtest -v || TEST_RESULT=1
 qore --enable-debug LibraryVersion.qtest -v || TEST_RESULT=1
 # the "starttls" option (needs no LDAP server)
 qore --enable-debug StartTls.qtest -v || TEST_RESULT=1
+# LDAP connections are refused where the network or the filesystem is restricted (needs no LDAP server)
+qore --enable-debug RestrictedNetwork.qtest -v || TEST_RESULT=1
 
 # Cleanup Docker container if requested
 if [ $USE_DOCKER -eq 1 ] && [ $CLEANUP -eq 1 ]; then

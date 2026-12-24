@@ -887,6 +887,14 @@ protected:
         return 0;
     }
 
+    //! checks the session for an operation that can make a connection (also to a referral)
+    DLLLOCAL int checkUseIntern(const char* m, ExceptionSink* xsink) const {
+        if (checkValidIntern(m, xsink)) {
+            return -1;
+        }
+        return qore_ldap_check_network(m, xsink);
+    }
+
     DLLLOCAL int unbindIntern(ExceptionSink* xsink, int my_timeout_ms = 0) {
         closeIntern();
 
@@ -943,6 +951,11 @@ protected:
     }
 
     DLLLOCAL int openIntern(ExceptionSink* xsink, const char* m, int my_timeout_ms) {
+        // the session connects to the server below
+        if (qore_ldap_check_network(m, xsink)) {
+            return -1;
+        }
+
         if (checkLdapError(m, "ldap_initialize", ldap_initialize(&ldp, uri->getBuffer()), xsink))
             return -1;
 
@@ -1149,6 +1162,10 @@ public:
 
     DLLLOCAL int bind(ExceptionSink* xsink, const QoreHashNode& bindh, int my_timeout_ms = 0) {
         AutoLocker al(m);
+        // LDAP connections are refused where the sandbox restricts the network or filesystem, whatever the URI (name-lookup series)
+        if (qore_ldap_check_network("bind", xsink)) {
+            return -1;
+        }
         // a client whose last connection could not be made secure has no context, but can bind again
         if (!uri && checkValidIntern("bind", xsink))
             return -1;
@@ -1273,7 +1290,7 @@ public:
         interact_data.password = password_node ? password_buf.c_str() : nullptr;
 
         AutoLocker al(m);
-        if (checkValidIntern("saslBind", xsink)) {
+        if (checkUseIntern("saslBind", xsink)) {
             return -1;
         }
 
@@ -1363,7 +1380,7 @@ public:
             return 0;
 
         AutoLocker al(m);
-        if (checkValidIntern("search", xsink))
+        if (checkUseIntern("search", xsink))
             return 0;
 
         // Check for interrupt before search
@@ -1531,7 +1548,7 @@ public:
         }
 
         AutoLocker al(m);
-        if (checkValidIntern("search", xsink)) {
+        if (checkUseIntern("search", xsink)) {
             return nullptr;
         }
         if (qore_check_cancel(xsink)) {
@@ -1677,7 +1694,7 @@ public:
             return -1;
 
         AutoLocker al(m);
-        if (checkValidIntern("add", xsink))
+        if (checkUseIntern("add", xsink))
             return -1;
 
         // Check for interrupt before add
@@ -1715,7 +1732,7 @@ public:
             return -1;
 
         AutoLocker al(m);
-        if (checkValidIntern("modify", xsink))
+        if (checkUseIntern("modify", xsink))
             return -1;
 
         // Check for interrupt before modify
@@ -1749,7 +1766,7 @@ public:
             return -1;
 
         AutoLocker al(m);
-        if (checkValidIntern("del", xsink))
+        if (checkUseIntern("del", xsink))
             return -1;
 
         // Check for interrupt before delete
@@ -1791,7 +1808,7 @@ public:
             return false;
 
         AutoLocker al(m);
-        if (checkValidIntern("compare", xsink))
+        if (checkUseIntern("compare", xsink))
             return false;
 
         // Check for interrupt before compare
@@ -1844,7 +1861,7 @@ public:
             return -1;
 
         AutoLocker al(m);
-        if (checkValidIntern("rename", xsink))
+        if (checkUseIntern("rename", xsink))
             return -1;
 
         // Check for interrupt before rename
@@ -1886,7 +1903,7 @@ public:
             return -1;
 
         AutoLocker al(m);
-        if (checkValidIntern("passwd", xsink))
+        if (checkUseIntern("passwd", xsink))
             return -1;
 
         // Check for interrupt before passwd
@@ -1923,7 +1940,7 @@ public:
         }
 
         AutoLocker al(m);
-        if (checkValidIntern("extendedOp", xsink)) {
+        if (checkUseIntern("extendedOp", xsink)) {
             return nullptr;
         }
 
@@ -2001,7 +2018,7 @@ public:
 
     DLLLOCAL BinaryNode* txnStart(ExceptionSink* xsink, int my_timeout_ms = 0) {
         AutoLocker al(m);
-        if (checkValidIntern("txnStart", xsink)) {
+        if (checkUseIntern("txnStart", xsink)) {
             return nullptr;
         }
         if (qore_check_cancel(xsink)) {
@@ -2055,7 +2072,7 @@ public:
             ? const_cast<char*>(static_cast<const char*>(txnid->getPtr())) : &empty_value;
 
         AutoLocker al(m);
-        if (checkValidIntern("txnEnd", xsink)) {
+        if (checkUseIntern("txnEnd", xsink)) {
             return -1;
         }
         if (qore_check_cancel(xsink)) {

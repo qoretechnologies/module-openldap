@@ -241,6 +241,13 @@ public class LdapConnectionPool {
                         }, seconds(hc_timeout));
                         healthy = True;
                     } catch (hash<ExceptionInfo> ex) {
+                        if (ex.err == "NETWORK-ACCESS-DENIED") {
+                            # the caller may not use the connection: it stays in the pool for other callers
+                            mutex.lock();
+                            available += connInfo;
+                            cond.signal();
+                            rethrow;
+                        }
                         # a server that refuses the search has answered: the connection works, unless the server says that
                         # it is not available, as one that is shutting down does
                         healthy = ex.err == "LDAP-RESULT-ERROR" && ex.arg !== LDAP_UNAVAILABLE;
@@ -515,6 +522,11 @@ public class LdapConnectionPool {
         # Note: mutex must already be held
         totalCreated++;
         mutex.unlock();
+        # a connection that is not made gives its place back (runs after the lock is taken again below)
+        on_error {
+            totalCreated--;
+            cond.signal();
+        }
         on_exit mutex.lock();
 
         return new LdapClient(uri, opts);

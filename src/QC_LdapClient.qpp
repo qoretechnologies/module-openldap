@@ -264,7 +264,18 @@ const DefaultTimeout = 60s;
 ///@}
 
 //! The LdapClient class
-/**
+/** @par Sandboxing
+    LDAP connections are refused where the network or the filesystem is restricted: the constructor,
+    @ref OpenLdap::LdapClient::copy() "copy()" and every method that can make a connection to the server or to a
+    referral raise \c NETWORK-ACCESS-DENIED when the sandbox that governs the calling code restricts outgoing network
+    connections or filesystem access, whatever the URI is; a filesystem restriction alone is enough, and a policy for
+    binding and listening alone does not count.  A client that trusted code created and gives to such code is refused
+    as well; trusted code lends a connection with a capability (\c SandboxManager::createSystemPolicyCall()).
+    @ref OpenLdap::LdapClient::getUri() "getUri()" and @ref OpenLdap::LdapClient::isSecure() "isSecure()" make no
+    connection and are not refused.  Without a sandbox, inside a system-policy capability of trusted code, and through
+    a policy barrier (\c SandboxManager::callWithSystemPolicy()) whose code was created before the restricted caller
+    ran, nothing is refused; a barrier masks the caller's policy but not provenance, so a client or closure created
+    while serving the restricted caller keeps that caller's policy and is refused even inside a barrier.
  */
 qclass LdapClient [arg=QoreLdapClient* ldap; dom=NETWORK; ns=OpenLdap; flags=final];
 

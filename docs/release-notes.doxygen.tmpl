@@ -16,6 +16,17 @@
 
     @subsection openldap_rel202_fixes Bug Fixes
 
+    - LDAP connections are refused where the network or the filesystem is restricted:
+      @ref OpenLdap::LdapClient "LdapClient" raises \c NETWORK-ACCESS-DENIED in its constructor,
+      @ref OpenLdap::LdapClient::copy() "copy()" and every method that can connect for code whose sandbox restricts
+      outgoing network connections or filesystem access; a filesystem restriction alone is enough.  The refusal does
+      not depend on the target: a sandbox that restricts any outgoing network or filesystem access refuses every LDAP
+      connection, also to a host that the network policy would otherwise allow
+    - A client that trusted code created and gives to code whose sandbox restricts the network or the filesystem is
+      refused as well; a capability (\c SandboxManager::createSystemPolicyCall()) is the way to lend a connection
+    - @ref ldapconnectionpoolintro "LdapConnectionPool" keeps its count of connections when a new connection fails,
+      and keeps a connection whose health check is refused by the sandbox (the refusal is raised to the caller);
+      before, each failure used up a place in the pool
     - The \c starttls option of @ref OpenLdap::LdapClient "LdapClient" makes the \c STARTTLS request the first one on
       each connection; before, connections failed now and then with an "Operations error", as an empty search was sent
       first, which the server could still count as outstanding. The timeout of

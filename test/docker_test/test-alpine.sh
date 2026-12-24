@@ -145,6 +145,8 @@ su -c "${QORE_BIN} LibldapIsolation.qtest -v" qore
 # no LDAP server is needed: the "starttls" option (the test has its own small server)
 su -c "${QORE_BIN} StartTls.qtest -v" qore
 su -c "QORE_BIN=${QORE_BIN} sh oracle-load-order.sh" qore
+# no LDAP server is needed: LDAP connections are refused where the network or the filesystem is restricted
+su -c "${QORE_BIN} RestrictedNetwork.qtest -v" qore
 
 # ... and they still do once the tests have run
 ${MODULE_SRC_DIR}/test/docker_test/check-loaded-modules.sh ${MODULE_SRC_DIR}/build
