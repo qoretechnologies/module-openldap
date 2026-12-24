@@ -131,6 +131,7 @@ string sub new_pool(string uri) {
         addTestCase("a sandbox that restricts only binding", \testBindPolicy());
         addTestCase("a closure of the sandboxed Program", \testSandboxedClosure());
         addTestCase("a policy barrier", \testPolicyBarrier());
+        addTestCase("a policy barrier whose code was made before", \testPolicyBarrierMadeBefore());
         addTestCase("a system-policy capability", \testCapability());
         addTestCase("asynchronous operations", \testAsync());
         addTestCase("a connection pool", \testPool());
@@ -340,8 +341,8 @@ string sub new_pool(string uri) {
         # callWithSystemPolicy() barrier masks the caller's network/filesystem policy for its duration, but object and
         # callback provenance stays in force: the closure (and the client object it makes) are created while serving
         # the sandboxed caller, so they keep that caller's policy and the LDAP connection is still refused.  Code
-        # created before the sandboxed caller runs connects through the barrier instead; trusted code can also lend a
-        # connection with a capability (createSystemPolicyCall(), see testCapability()).
+        # created before the sandboxed caller runs connects through the barrier (see testPolicyBarrierMadeBefore());
+        # trusted code can also lend a connection with a capability (createSystemPolicyCall(), see testCapability()).
         hash<auto> r = p.callFunction("run", auto sub () {
             return SandboxManager::callWithSystemPolicy(hash<auto> sub () {
                 try {
@@ -354,6 +355,36 @@ string sub new_pool(string uri) {
         });
         assertEq("NETWORK-ACCESS-DENIED", r.err);
         assertEq(before, counts(), "no connection arrives");
+    }
+
+    testPolicyBarrierMadeBefore() {
+        # The closure is created by trusted code before any sandboxed code runs, so it carries no sandbox provenance.
+        # Sandboxed code calls trusted code that invokes it: without a barrier the sandboxed caller's network policy is
+        # inherited and the connection is refused, but through callWithSystemPolicy() the barrier masks that policy
+        # and - the closure having no provenance of its own - the LDAP connection is made.  Contrast testPolicyBarrier(),
+        # where the closure is created while serving the sandboxed caller, keeps its provenance and is refused.
+        code connect = hash<auto> sub () {
+            try {
+                OpenLdap::LdapClient c(uri, {"timeout": 15s});
+                return {"err": "none"};
+            } catch (hash<ExceptionInfo> ex) {
+                return {"err": ex.err, "desc": ex.desc};
+            }
+        };
+        Program p = sandboxed(restricting());
+        hash<auto> before = counts();
+        # no barrier: the sandboxed caller's network policy is inherited, so the connection is refused
+        hash<auto> no_barrier = p.callFunction("run", auto sub () {
+            return connect();
+        });
+        assertEq("NETWORK-ACCESS-DENIED", no_barrier.err);
+        assertEq(before, counts(), "no connection arrives without the barrier");
+        # through the barrier: the caller's policy is masked and the pre-made closure has no provenance, so it connects
+        hash<auto> barrier = p.callFunction("run", auto sub () {
+            return SandboxManager::callWithSystemPolicy(connect);
+        });
+        assertEq("none", barrier.err);
+        assertEq(plus(before, "tcp", 1, 1), counts(), "exactly the barriered connection arrives");
     }
 
     testCapability() {
