@@ -116,6 +116,19 @@ if (QORE_OPENLDAP_ISOLATE)
     endif()
 endif()
 
+# The module calls liblber itself, so where it is linked with libldap, it is linked with the liblber of that libldap too.
+if (QORE_OPENLDAP_LINK_LIBS STREQUAL OpenLDAP_LIB_R)
+    get_filename_component(_ldap_dir "${OpenLDAP_LIB_R}" DIRECTORY)
+    find_library(OpenLDAP_LIB_LBER NAMES lber PATHS "${_ldap_dir}" NO_DEFAULT_PATH)
+    find_library(OpenLDAP_LIB_LBER NAMES lber)
+    if (NOT OpenLDAP_LIB_LBER)
+        message(FATAL_ERROR "The liblber of OpenLDAP is required but not found")
+    endif()
+    message(STATUS "found lib ${OpenLDAP_LIB_LBER}")
+    list(APPEND QORE_OPENLDAP_LINK_LIBS ${OpenLDAP_LIB_LBER})
+    set(_ldap_check_lber ${APPLE})
+endif()
+
 # Check for C++11.
 include(CheckCXXCompilerFlag)
 CHECK_CXX_COMPILER_FLAG("-std=c++11" COMPILER_SUPPORTS_CXX11)
@@ -168,6 +181,18 @@ foreach(_ldap_qpp_source IN LISTS QPP_SRC)
 endforeach()
 
 qore_external_binary_module(${module_name} "${PROJECT_VERSION}" ${QORE_OPENLDAP_LINK_LIBS})
+if (_ldap_check_lber)
+    find_program(OTOOL_EXECUTABLE otool)
+    if (NOT OTOOL_EXECUTABLE)
+        message(FATAL_ERROR "otool is required but not found")
+    endif()
+    add_custom_command(TARGET ${module_name} POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" "-DMODULE=$<TARGET_FILE:${module_name}>" "-DLDAP_LIBRARY=${OpenLDAP_LIB_R}"
+            "-DOTOOL=${OTOOL_EXECUTABLE}" -P "${CMAKE_SOURCE_DIR}/cmake/CheckLinkedLibraries.cmake"
+        COMMENT "Checking that the module uses the same liblber as libldap"
+        VERBATIM
+    )
+endif()
 
 # Install user modules
 qore_external_user_module("qlib/LdapHelper.qm" "")
