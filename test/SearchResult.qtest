@@ -42,6 +42,7 @@ class SearchResultTest inherits QUnit::Test {
         addTestCase("a reference that cannot be followed", \lostReferenceTest());
         addTestCase("a referral as the answer", \referralTest());
         addTestCase("LdapClientHelper", \helperTest());
+        addTestCase("LdapSchema", \schemaTest());
         addTestCase("LdapConnectionPool keeps a connection whose check is refused", \poolTest());
         set_return_value(main());
     }
@@ -205,15 +206,56 @@ class SearchResultTest inherits QUnit::Test {
         # the server has answered
         server.answer(refused);
         assertTrue(helper.ping());
+        server.answer(({"result": {"code": LDAP_BUSY}},));
+        assertTrue(helper.ping());
+        # a server that is shutting down
+        server.answer(({"result": {"code": LDAP_UNAVAILABLE}},));
+        assertFalse(helper.ping());
+    }
+
+    schemaTest() {
+        LdapClient ldap = getClient();
+        hash<auto> refused = {"result": NoAccess};
+        hash<auto> missing = {"result": {"code": LDAP_NO_SUCH_OBJECT}};
+        hash<auto> schema = {"entries": ("cn=Subschema",), "attribute": "objectClasses",
+            "value": "( 2.5.6.6 NAME 'person' SUP top STRUCTURAL MUST ( sn $ cn ) )", "result": Success};
+        hash<auto> root = {"entries": ("",), "attribute": "subschemaSubentry", "value": "cn=named", "result": Success};
+
+        # the server does not tell the name of the schema's entry
+        foreach hash<auto> answer in (refused, missing, {"result": Success}) {
+            server.answer((answer, schema));
+            LdapSchema s(ldap);
+            assertEq(("sn", "cn"), s.getObjectClass("person").must);
+            assertEq(("", "cn=Subschema"), server.getBases());
+        }
+        server.answer((root, schema));
+        assertEq("person", (new LdapSchema(ldap)).getObjectClass("person").name);
+        assertEq(("", "cn=named"), server.getBases());
+
+        # there is no entry with the usual name
+        server.answer((refused, missing));
+        assertNothing((new LdapSchema(ldap)).getObjectClass("person"));
+        # but the one that the server names must be there, and it must be given
+        code load = sub () { new LdapSchema(ldap); };
+        server.answer((root, missing));
+        assertThrows("LDAP-RESULT-ERROR", load);
+        server.answer((refused, refused));
+        assertThrows("LDAP-RESULT-ERROR", load);
     }
 
     poolTest() {
         LdapConnectionPool pool(server.getUri(), {"binddn": "cn=dummy", "password": "dummy"},
             {"min_connections": 1, "max_connections": 1, "health_check": True});
-        server.answer(({"result": NoAccess},));
         int connections = server.getConnections();
+        foreach hash<auto> result in (NoAccess, {"code": LDAP_BUSY}) {
+            server.answer(({"result": result},));
+            LdapClient conn = pool.get();
+            assertEq(connections, server.getConnections(), "no new connection is made");
+            pool.release(conn);
+        }
+        server.answer(({"result": {"code": LDAP_UNAVAILABLE}},));
         LdapClient conn = pool.get();
-        assertEq(connections, server.getConnections(), "no new connection is made");
+        assertEq(connections + 1, server.getConnections(), "the connection of a server that shuts down is replaced");
         pool.release(conn);
     }
 }
@@ -230,6 +272,8 @@ class FakeLdapServer {
         list<hash<auto>> answers = ();
         #! the cookies in the paged results controls of the searches since the last call of answer()
         list<string> cookies = ();
+        #! the search bases since then
+        list<string> bases = ();
         int connections = 0;
 
         # tags of BER (X.690) and of LDAP (RFC 4511)
@@ -266,6 +310,12 @@ class FakeLdapServer {
         AutoLock al(m);
         self.answers = answers;
         cookies = ();
+        bases = ();
+    }
+
+    list<string> getBases() {
+        AutoLock al(m);
+        return bases;
     }
 
     list<string> getCookies() {
@@ -321,7 +371,8 @@ class FakeLdapServer {
                         FakeLdapServer::send(s, id.value, FakeLdapServer::result(BindResponse, {"code": 0}));
                         break;
                     case SearchRequest:
-                        search(s, id.value, pos < request.size() ? FakeLdapServer::next(request, \pos).value : NOTHING);
+                        search(s, id.value, op.value,
+                            pos < request.size() ? FakeLdapServer::next(request, \pos).value : NOTHING);
                         break;
                     default:
                         return;
@@ -335,10 +386,12 @@ class FakeLdapServer {
         }
     }
 
-    private search(Socket s, binary id, *binary controls) {
+    private search(Socket s, binary id, binary op, *binary controls) {
+        int pos = 0;
         hash<auto> a = {"result": {"code": 0}};
         {
             AutoLock al(m);
+            bases += FakeLdapServer::next(op, \pos).value.toString("utf8");
             if (controls) {
                 cookies += FakeLdapServer::getCookie(controls);
             }
@@ -348,8 +401,8 @@ class FakeLdapServer {
         }
         foreach string dn in (a.entries) {
             FakeLdapServer::send(s, id, FakeLdapServer::ber(SearchEntry, FakeLdapServer::str(dn)
-                + FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Sequence, FakeLdapServer::str("cn")
-                    + FakeLdapServer::ber(SetOf, FakeLdapServer::str("value"))))));
+                + FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Sequence, FakeLdapServer::str(a.attribute ?? "cn")
+                    + FakeLdapServer::ber(SetOf, FakeLdapServer::str(a.value ?? "value"))))));
         }
         foreach string uri in (a.references) {
             FakeLdapServer::send(s, id, FakeLdapServer::ber(SearchReference, FakeLdapServer::str(uri)));

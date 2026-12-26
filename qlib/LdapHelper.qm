@@ -561,7 +561,15 @@ public class LdapSearchIterator inherits AbstractIterator {
     }
 }
 
+# returns True if the server has said that an entry does not exist
+bool sub is_no_such_object(hash<ExceptionInfo> ex) {
+    return ex.err == "LDAP-RESULT-ERROR" && ex.arg === LDAP_NO_SUCH_OBJECT;
+}
+
 #! Extended LDAP client with helper methods
+/** All searches raise an \c LDAP-RESULT-ERROR exception if the server refuses the search or if the search base does not
+    exist; only getEntry() and entryExists() have an answer for an entry that does not exist.
+*/
 public class LdapClientHelper {
     private {
         LdapClient client;
@@ -599,7 +607,9 @@ public class LdapClientHelper {
     /**
         @param searchOpts search options
         @param timeout optional timeout
-        @return list of LdapEntry objects
+        @return list of LdapEntry objects; empty if no entry matches
+
+        @throw LDAP-RESULT-ERROR the server refused the search, or the search base does not exist
     */
     list<LdapEntry> searchEntries(hash<auto> searchOpts, *timeout timeout) {
         hash<auto> results = client.search(searchOpts, timeout);
@@ -634,7 +644,7 @@ public class LdapClientHelper {
                 return new LdapEntry(dn, results{dn});
             }
         } catch (hash<ExceptionInfo> ex) {
-            if (!isNoSuchObject(ex)) {
+            if (!is_no_such_object(ex)) {
                 rethrow;
             }
         }
@@ -659,16 +669,11 @@ public class LdapClientHelper {
             }, timeout);
             return results.hasKey(dn);
         } catch (hash<ExceptionInfo> ex) {
-            if (isNoSuchObject(ex)) {
+            if (is_no_such_object(ex)) {
                 return False;
             }
             rethrow;
         }
-    }
-
-    #! Returns @ref True if the server has said that an entry does not exist
-    private static bool isNoSuchObject(hash<ExceptionInfo> ex) {
-        return ex.err == "LDAP-RESULT-ERROR" && ex.arg === LDAP_NO_SUCH_OBJECT;
     }
 
     #! Tests if the connection is alive
@@ -685,8 +690,8 @@ public class LdapClientHelper {
             }, timeout ?? 5s);
             return True;
         } catch (hash<ExceptionInfo> ex) {
-            # a server that refuses the search has answered
-            return ex.err == "LDAP-RESULT-ERROR";
+            # a server that refuses the search has answered; one that is shutting down can say that it is not available
+            return ex.err == "LDAP-RESULT-ERROR" && ex.arg !== LDAP_UNAVAILABLE;
         }
     }
 
@@ -1051,35 +1056,57 @@ public class LdapSchema {
     }
 
     #! Loads the schema from the LDAP server
-    /**
+    /** If the server does not tell the name of the schema's entry, \c "cn=Subschema" is read; if that entry does not
+        exist, the schema is empty
+
         @param client the LdapClient to use
         @param timeout optional timeout
+
+        @throw LDAP-RESULT-ERROR the server refused to give the schema
     */
     constructor(LdapClient client, *timeout timeout) {
         # Step 1: get subschemaSubentry DN from root DSE
-        hash<auto> rootDse = client.search({
-            "base": "",
-            "filter": "(objectClass=*)",
-            "scope": LDAP_SCOPE_BASE,
-            "attributes": "subschemaSubentry",
-        }, timeout);
+        *hash<auto> rootDse;
+        try {
+            rootDse = client.search({
+                "base": "",
+                "filter": "(objectClass=*)",
+                "scope": LDAP_SCOPE_BASE,
+                "attributes": "subschemaSubentry",
+            }, timeout);
+        } catch (hash<ExceptionInfo> ex) {
+            # a server that refuses this can still give its schema
+            if (ex.err != "LDAP-RESULT-ERROR") {
+                rethrow;
+            }
+        }
 
         string schemaDn = "cn=Subschema";  # fallback
+        bool named = False;
         foreach string dn in (keys rootDse) {
             auto val = rootDse{dn}.subschemaSubentry ?? rootDse{dn}.subschemasubentry;
             if (exists val) {
                 schemaDn = val.typeCode() == NT_LIST ? val[0] : val;
+                named = True;
                 break;
             }
         }
 
         # Step 2: read schema attributes
-        hash<auto> schemaResult = client.search({
-            "base": schemaDn,
-            "filter": "(objectClass=*)",
-            "scope": LDAP_SCOPE_BASE,
-            "attributes": ("objectClasses", "attributeTypes"),
-        }, timeout);
+        *hash<auto> schemaResult;
+        try {
+            schemaResult = client.search({
+                "base": schemaDn,
+                "filter": "(objectClass=*)",
+                "scope": LDAP_SCOPE_BASE,
+                "attributes": ("objectClasses", "attributeTypes"),
+            }, timeout);
+        } catch (hash<ExceptionInfo> ex) {
+            # the name was only a guess
+            if (named || !is_no_such_object(ex)) {
+                rethrow;
+            }
+        }
 
         foreach string dn in (keys schemaResult) {
             hash<auto> attrs = schemaResult{dn};

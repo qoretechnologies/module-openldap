@@ -174,6 +174,12 @@ namespace OpenLdap;
 
 //! the object that is the target or the search base of an operation does not exist
 const LDAP_NO_SUCH_OBJECT = LDAP_NO_SUCH_OBJECT;
+
+//! the server is too busy for the operation
+const LDAP_BUSY = LDAP_BUSY;
+
+//! the server is not available, for example because it is shutting down
+const LDAP_UNAVAILABLE = LDAP_UNAVAILABLE;
 ///@}
 
 /** @defgroup ldap_modify_constants LDAP Modify Constants
@@ -391,7 +397,9 @@ my hash $h = $ldap.search(("base": "dc=example,dc=cp,", "filter": "(objectClass=
 
     @throw LDAP-NO-CONTEXT the LDAP session is not connected or the session context is not bound
     @throw LDAP-ERROR an error occurred performing the search
-    @throw LDAP-RESULT-ERROR the server refused the search or ended it before all entries were returned (ex: no such search base, insufficient access, or the size or time limit was exceeded); no entries are returned in this case; the exception argument is the LDAP result code (see @ref ldap_result_constants)
+    @throw LDAP-RESULT-ERROR the server refused the search or ended it before all entries were returned (ex: no such search base, insufficient access, or the size or time limit was exceeded); no entries are returned in this case; the exception argument is the LDAP result code (see @ref ldap_result_constants); this also happens if the library follows a reference to another server and that server refuses the search: set the \c no-referrals option of the client if the entries of other servers are not needed
+
+    @note A reference to another server that is not followed is not reported: with the \c no-referrals option, or if the other server cannot be reached, the search counts as complete, and only the entries of the server that was asked are returned
     @throw LDAP-CONTROL-ERROR invalid control specification
     @throw ENCODING-CONVERSION-ERROR this exception could be thrown if there is an error converting any string's encoding to UTF-8 before sending to the server
  */

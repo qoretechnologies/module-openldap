@@ -237,8 +237,9 @@ public class LdapConnectionPool {
                         }, seconds(hc_timeout));
                         healthy = True;
                     } catch (hash<ExceptionInfo> ex) {
-                        # a server that refuses the search has answered: the connection works
-                        healthy = ex.err == "LDAP-RESULT-ERROR";
+                        # a server that refuses the search has answered: the connection works, unless the server says that
+                        # it is not available, as one that is shutting down does
+                        healthy = ex.err == "LDAP-RESULT-ERROR" && ex.arg !== LDAP_UNAVAILABLE;
                     }
                     mutex.lock();
 

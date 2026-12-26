@@ -1594,13 +1594,14 @@ public:
                 }
                 ldap_controls_free(resp_ctrls);
             }
-        } while (cookie.bv_val && cookie.bv_len > 0);
+            // an error while the entries were read ends the search
+        } while (!*xsink && cookie.bv_val && cookie.bv_len > 0);
 
         if (cookie.bv_val) {
             ber_memfree(cookie.bv_val);
         }
 
-        return h.release();
+        return *xsink ? nullptr : h.release();
     }
 
     DLLLOCAL int add(ExceptionSink* xsink, const QoreStringNode* dn, const QoreHashNode* attr, int my_timeout_ms = 0, const QoreListNode* server_controls = nullptr) {
