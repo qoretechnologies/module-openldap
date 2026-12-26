@@ -27,8 +27,10 @@
 
 #include <memory>
 
-QoreLdapParseResultHelper::QoreLdapParseResultHelper(const char *n_meth, const char* n_f, QoreLdapClient* n_l, LDAPMessage* msg, ExceptionSink* xs) : meth(n_meth), f(n_f), l(n_l), xsink(xs), err(0), matched(0), text(0), refs(0) {
-   l->checkLdapError(meth, f, ldap_parse_result(l->ldp, msg, &err, &matched, &text, &refs, 0, 1), xsink);
+QoreLdapParseResultHelper::QoreLdapParseResultHelper(const char *n_meth, const char* n_f, QoreLdapClient* n_l,
+        LDAPMessage* msg, ExceptionSink* xs, LDAPControl*** ctrls, bool free_msg)
+        : meth(n_meth), f(n_f), l(n_l), xsink(xs), err(0), matched(0), text(0), refs(0) {
+   l->checkLdapError(meth, f, ldap_parse_result(l->ldp, msg, &err, &matched, &text, &refs, ctrls, free_msg), xsink);
 }
 
 int QoreLdapParseResultHelper::check() const {
@@ -42,7 +44,7 @@ int QoreLdapParseResultHelper::check() const {
       desc->sprintf(" (matched: '%s')", matched);
    //if (refs) { }
 
-   xsink->raiseException("LDAP-RESULT-ERROR", desc);
+   xsink->raiseExceptionArg("LDAP-RESULT-ERROR", err, desc);
    return -1;
 }
 
@@ -162,6 +164,16 @@ const LDAP_SCOPE_SUBTREE = LDAP_SCOPE_SUBTREE;
 /** this option is only supported on LDAP servers that support the LDAP Subordinates Search Scope extension
  */
 const LDAP_SCOPE_CHILDREN = LDAP_SCOPE_CHILDREN;
+///@}
+
+/** @defgroup ldap_result_constants LDAP Result Code Constants
+    The result code of a refused or incomplete operation is the argument of its \c LDAP-RESULT-ERROR exception
+ */
+///@{
+namespace OpenLdap;
+
+//! the object that is the target or the search base of an operation does not exist
+const LDAP_NO_SUCH_OBJECT = LDAP_NO_SUCH_OBJECT;
 ///@}
 
 /** @defgroup ldap_modify_constants LDAP Modify Constants
@@ -373,12 +385,13 @@ my hash $h = $ldap.search(("base": "dc=example,dc=cp,", "filter": "(objectClass=
     - \c "value": (optional binary or string) the BER-encoded control value
     - \c "critical": (optional bool) if \c True, the server must honor the control or return an error; default: \c False
 
-    @return a hash of the return value of the search; the hash is empty if no search results are available; the hash is keyed by Distinguished Names; each value is also a hash of attributes and attribute values
+    @return a hash of the return value of the search; the hash is empty if the server has no matching entry; the hash is keyed by Distinguished Names; each value is also a hash of attributes and attribute values
 
     @note strings are converted to UTF-8 before sending to the server if necessary
 
     @throw LDAP-NO-CONTEXT the LDAP session is not connected or the session context is not bound
     @throw LDAP-ERROR an error occurred performing the search
+    @throw LDAP-RESULT-ERROR the server refused the search or ended it before all entries were returned (ex: no such search base, insufficient access, or the size or time limit was exceeded); no entries are returned in this case; the exception argument is the LDAP result code (see @ref ldap_result_constants)
     @throw LDAP-CONTROL-ERROR invalid control specification
     @throw ENCODING-CONVERSION-ERROR this exception could be thrown if there is an error converting any string's encoding to UTF-8 before sending to the server
  */

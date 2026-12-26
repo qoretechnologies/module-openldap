@@ -655,7 +655,17 @@ protected:
     char** refs;
 
 public:
-    DLLLOCAL QoreLdapParseResultHelper(const char *n_meth, const char* n_f, QoreLdapClient* n_l, LDAPMessage* msg, ExceptionSink* xs);
+    //! parses the result of an operation
+    /** @param n_meth the name of the method
+        @param n_f the name of the library function
+        @param n_l the client
+        @param msg the result
+        @param xs any errors in parsing the result are raised here
+        @param ctrls if given, the controls of the response are returned here; they must be freed by the caller
+        @param free_msg if true, the result is freed
+    */
+    DLLLOCAL QoreLdapParseResultHelper(const char *n_meth, const char* n_f, QoreLdapClient* n_l, LDAPMessage* msg,
+        ExceptionSink* xs, LDAPControl*** ctrls = nullptr, bool free_msg = true);
 
     DLLLOCAL ~QoreLdapParseResultHelper() {
         if (matched)
@@ -843,6 +853,15 @@ protected:
         if (*xsink)
             return -1;
         return prh.check();
+    }
+
+    //! raises an exception if a search did not end with success; does not free the result
+    /** The entries that arrived before the error are not all entries, so the search has no result then
+        (https://github.com/qoretechnologies/qore/issues/10234)
+    */
+    DLLLOCAL int checkSearchResult(LDAPMessage* res, ExceptionSink* xsink, LDAPControl*** ctrls = nullptr) {
+        QoreLdapParseResultHelper prh("search", "ldap_search_ext", this, res, xsink, ctrls, false);
+        return *xsink ? -1 : prh.check();
     }
 
     int checkLdapResult(const char* meth, const char* f, int ec, ExceptionSink* xsink) const {
@@ -1329,6 +1348,10 @@ public:
 
         ON_BLOCK_EXIT(ldap_msgfree, res);
 
+        if (checkSearchResult(res, xsink)) {
+            return 0;
+        }
+
         ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
 
         //printd(5, "LdapClient::search() results: %d entries: %d\n", ldap_count_messages(ldp, res), ldap_count_entries(ldp, res));
@@ -1540,9 +1563,6 @@ public:
                 return nullptr;
             }
 
-            // extract entries from this page
-            extractSearchEntries(*h, res, entry_index, xsink, search_binary);
-
             // free old cookie
             if (cookie.bv_val) {
                 ber_memfree(cookie.bv_val);
@@ -1550,9 +1570,20 @@ public:
                 cookie.bv_len = 0;
             }
 
-            // parse response controls to get new cookie
+            ON_BLOCK_EXIT(ldap_msgfree, res);
+
+            // check the result of this page, and get the response controls with the new cookie
             LDAPControl** resp_ctrls = nullptr;
-            ldap_parse_result(ldp, res, nullptr, nullptr, nullptr, nullptr, &resp_ctrls, 0);
+            if (checkSearchResult(res, xsink, &resp_ctrls)) {
+                if (resp_ctrls) {
+                    ldap_controls_free(resp_ctrls);
+                }
+                return nullptr;
+            }
+
+            // extract entries from this page
+            extractSearchEntries(*h, res, entry_index, xsink, search_binary);
+
             if (resp_ctrls) {
                 for (int i = 0; resp_ctrls[i]; ++i) {
                     if (!strcmp(resp_ctrls[i]->ldctl_oid, LDAP_CONTROL_PAGEDRESULTS)) {
@@ -1563,9 +1594,6 @@ public:
                 }
                 ldap_controls_free(resp_ctrls);
             }
-
-            ldap_msgfree(res);
-
         } while (cookie.bv_val && cookie.bv_len > 0);
 
         if (cookie.bv_val) {

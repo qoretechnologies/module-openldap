@@ -616,6 +616,8 @@ public class LdapClientHelper {
         @param attributes optional list of attributes to retrieve
         @param timeout optional timeout
         @return the LdapEntry or NOTHING if not found
+
+        @throw LDAP-RESULT-ERROR the server refused the search
     */
     *LdapEntry getEntry(string dn, *softlist<string> attributes, *timeout timeout) {
         hash<auto> opts = {
@@ -626,9 +628,15 @@ public class LdapClientHelper {
         if (exists attributes) {
             opts.attributes = attributes;
         }
-        hash<auto> results = client.search(opts, timeout);
-        if (results.hasKey(dn)) {
-            return new LdapEntry(dn, results{dn});
+        try {
+            hash<auto> results = client.search(opts, timeout);
+            if (results.hasKey(dn)) {
+                return new LdapEntry(dn, results{dn});
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            if (!isNoSuchObject(ex)) {
+                rethrow;
+            }
         }
         return NOTHING;
     }
@@ -638,6 +646,8 @@ public class LdapClientHelper {
         @param dn the distinguished name
         @param timeout optional timeout
         @return True if the entry exists
+
+        @throw LDAP-RESULT-ERROR the server refused the search, so it is not known if the entry exists
     */
     bool entryExists(string dn, *timeout timeout) {
         try {
@@ -649,11 +659,16 @@ public class LdapClientHelper {
             }, timeout);
             return results.hasKey(dn);
         } catch (hash<ExceptionInfo> ex) {
-            if (ex.err == "LDAP-RESULT-ERROR") {
+            if (isNoSuchObject(ex)) {
                 return False;
             }
             rethrow;
         }
+    }
+
+    #! Returns @ref True if the server has said that an entry does not exist
+    private static bool isNoSuchObject(hash<ExceptionInfo> ex) {
+        return ex.err == "LDAP-RESULT-ERROR" && ex.arg === LDAP_NO_SUCH_OBJECT;
     }
 
     #! Tests if the connection is alive
@@ -670,7 +685,8 @@ public class LdapClientHelper {
             }, timeout ?? 5s);
             return True;
         } catch (hash<ExceptionInfo> ex) {
-            return False;
+            # a server that refuses the search has answered
+            return ex.err == "LDAP-RESULT-ERROR";
         }
     }
 

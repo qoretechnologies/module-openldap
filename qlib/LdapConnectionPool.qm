@@ -236,8 +236,9 @@ public class LdapConnectionPool {
                             "attributes": "namingContexts",
                         }, seconds(hc_timeout));
                         healthy = True;
-                    } catch () {
-                        healthy = False;
+                    } catch (hash<ExceptionInfo> ex) {
+                        # a server that refuses the search has answered: the connection works
+                        healthy = ex.err == "LDAP-RESULT-ERROR";
                     }
                     mutex.lock();
 

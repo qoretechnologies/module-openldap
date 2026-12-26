@@ -61,6 +61,16 @@
     - Fixed unreachable code in @ref OpenLdap::LdapClient::del() "LdapClient::del()"
     - Corrected return types for @ref OpenLdap::LdapClient::compare() "LdapClient::compare()" and
       @ref OpenLdap::LdapClient::isSecure() "LdapClient::isSecure()"
+    - @ref OpenLdap::LdapClient::search() "LdapClient::search()" raises an \c LDAP-RESULT-ERROR exception if the server
+      refuses the search or ends it before all entries were returned; before, a refused search returned an empty hash
+      like a search without results, and a search that exceeded a limit returned some of the entries. A search base that
+      does not exist also raises the exception. The argument of the exception is the LDAP result code (see
+      @ref ldap_result_constants). If the library follows a reference to a server that refuses the search, the search
+      fails as well: use the \c no-referrals option of the client if the references are not needed, for example in
+      searches from the root of an Active Directory domain
+      (<a href="https://github.com/qoretechnologies/qore/issues/10234">issue 10234</a>)
+    - @ref LdapClientHelper::entryExists() raises an exception if the server refuses the search; before, it returned
+      \c False as for an entry that does not exist
     - Prevented a null distinguished name returned by the LDAP library from causing a crash in
       @ref OpenLdap::LdapClient::search() "LdapClient::search()"
 
