@@ -59,8 +59,9 @@ module LdapActiveDirectory {
     For a login with GSSAPI (see \c LdapClient::saslBind() in the openldap module):
     - With TLS, turn the security layer of SASL off with <tt>"ssf-max": 0</tt>; Active Directory closes the connection if
       it is asked for a second layer inside TLS
-    - Without TLS, leave the option out: a domain controller requires the security layer by default, and answers with the
-      error "Strong(er) authentication required" without it
+    - Without TLS, leave the option out: a domain controller that requires LDAP signing answers with the error
+      "Strong(er) authentication required" without the security layer. New domains of Windows Server 2025 require it by
+      default; with Windows Server 2022 and earlier versions, it is an option of the administrator
     - If the address of the server resolves to another name than the one that its Kerberos service principal has, set
       <tt>"nocanon": True</tt>; otherwise, the library asks for a ticket for that other name
 
