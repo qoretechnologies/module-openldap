@@ -1655,7 +1655,14 @@ public:
                 for (int i = 0; resp_ctrls[i]; ++i) {
                     if (!strcmp(resp_ctrls[i]->ldctl_oid, LDAP_CONTROL_PAGEDRESULTS)) {
                         ber_int_t total_count = 0;
-                        ldap_parse_pageresponse_control(ldp, resp_ctrls[i], &total_count, &cookie);
+                        // without the cookie, this would look like the last page
+                        // the library reads a value even if there is none
+                        rc = resp_ctrls[i]->ldctl_value.bv_len
+                            ? ldap_parse_pageresponse_control(ldp, resp_ctrls[i], &total_count, &cookie)
+                            : LDAP_DECODING_ERROR;
+                        if (rc != LDAP_SUCCESS) {
+                            doLdapError("search", "ldap_parse_pageresponse_control", rc, xsink);
+                        }
                         break;
                     }
                 }

@@ -151,7 +151,12 @@ public class ActiveDirectoryClient inherits LdapClientHelper {
                 throw "LDAP-AD-ERROR", sprintf("the server returned %y instead of the values from %d of "
                     "attribute %y of %y", key, low, attrName, dn);
             }
-            allValues += attrs{key} ?? ();
+            softlist<auto> values = attrs{key} ?? ();
+            if (range[1] != "*" && values.size() != int(range[1]) - low + 1) {
+                throw "LDAP-AD-ERROR", sprintf("the server returned %d value%s in %y of %y", values.size(),
+                    values.size() == 1 ? "" : "s", key, dn);
+            }
+            allValues += values;
             if (range[1] == "*") {
                 return allValues;
             }
