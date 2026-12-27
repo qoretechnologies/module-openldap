@@ -27,6 +27,8 @@
 
 #include <ldap.h>
 
+#include "LdapReferrals.h"
+
 #include <errno.h>
 #include <string.h>
 
@@ -692,6 +694,8 @@ protected:
     LDAP* ldp;
     // mutual-exclusion lock
     mutable QoreThreadLock m;
+    // the connections for referrals
+    mutable QoreLdapReferrals referrals;
     // saved URI
     QoreStringNode* uri;
     // saved bind parameters
@@ -749,6 +753,9 @@ protected:
 
     int checkLdapError(const char* meth, const char* f, int ec, ExceptionSink* xsink) const {
         //printd(5, "QoreLdapClient::checkLdapError() %s() rc: %d\n", f, ec);
+        if (referrals.check(xsink)) {
+            return -1;
+        }
         if (ec == LDAP_SUCCESS)
             return 0;
         doLdapError(meth, f, ec, xsink);
@@ -864,8 +871,16 @@ protected:
         return *xsink ? -1 : prh.check();
     }
 
-    int checkLdapResult(const char* meth, const char* f, int ec, ExceptionSink* xsink) const {
+    //! raises an exception if there is no result, or if a referral was refused; frees the result then
+    int checkLdapResult(const char* meth, const char* f, int ec, LDAPMessage*& res, ExceptionSink* xsink) const {
         //printd(5, "QoreLdapClient::checkLdapResult() rc: %d\n", ec);
+        if (referrals.check(xsink)) {
+            if (res) {
+                ldap_msgfree(res);
+                res = nullptr;
+            }
+            return -1;
+        }
         // timeout
         if (!ec) {
             doLdapError(meth, f, LDAP_TIMEOUT, xsink);
@@ -905,6 +920,7 @@ protected:
         if (ldp) {
             ldap_unbind_ext_s(ldp, 0, 0);
             ldp = 0;
+            referrals.clear();
         }
     }
 
@@ -938,15 +954,11 @@ protected:
         return rc;
     }
 
-    //! opens the connection and issues a STARTTLS as the first request on it, if it is not already secure
+    //! issues a STARTTLS as the first request on the open connection, if it is not already secure
     /** RFC 4511 4.14.1: no other operation may be outstanding.  A server can count a request as outstanding for a
         moment after the client has its answer, so nothing may be sent before.
     */
     DLLLOCAL int startTlsIntern(ExceptionSink* xsink, const char* m, int my_timeout_ms) {
-        // sends no request; with ldaps:// (which can be one of several URIs) the connection is secure then
-        if (checkLdapError(m, "ldap_connect", ldap_connect(ldp), xsink)) {
-            return -1;
-        }
         if (ldap_tls_inplace(ldp)) {
             return 0;
         }
@@ -1010,16 +1022,27 @@ protected:
         if (qore_check_cancel(xsink))
             return -1;
 
+        // sends no request; with ldaps:// (which can be one of several URIs) the connection is secure then
+        if (checkLdapError(m, "ldap_connect", ldap_connect(ldp), xsink)) {
+            return -1;
+        }
+
+        // the connections that libldap opens from now on follow referrals
+        if (referrals.init(ldp, tls || ldap_tls_inplace(ldp), timeout_ms)) {
+            xsink->raiseException("LDAP-ERROR", "failed to set the options for referrals; ldap_set_option() failed");
+            return -1;
+        }
+
         if (tls) {
             return startTlsIntern(xsink, m, my_timeout_ms);
         }
 
-        // force a connection to the server with an empty search request and ignore the result
+        // check the connection to the server with an empty search request and ignore the result
         int msgid;
         if (checkLdapError(m, "ldap_search_ext", ldap_search_ext(ldp, 0, LDAP_SCOPE_BASE, 0, 0, 0, 0, 0, 0, 0, &msgid), xsink))
             return -1;
         LDAPMessage* res = 0;
-        if (checkLdapResult(m, "ldap_search_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, &timeout, &res), xsink)) {
+        if (checkLdapResult(m, "ldap_search_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, &timeout, &res), res, xsink)) {
             assert(!res);
             return -1;
         }
@@ -1065,7 +1088,7 @@ protected:
         LDAPMessage* result = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult(m, "ldap_sasl_bind", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &result), xsink)) {
+        if (checkLdapResult(m, "ldap_sasl_bind", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &result), result, xsink)) {
             assert(!result);
             return -1;
         }
@@ -1412,7 +1435,7 @@ public:
         LDAPMessage* res = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult("search", "ldap_search_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), xsink)) {
+        if (checkLdapResult("search", "ldap_search_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
             assert(!res);
             return 0;
         }
@@ -1636,15 +1659,12 @@ public:
 
             LDAPMessage* res = nullptr;
             TimeoutHelper timeout(my_timeout_ms);
-            rc = ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : nullptr, &res);
-            if (!rc || rc == -1) {
+            if (checkLdapResult("search", "ldap_search_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL,
+                    my_timeout_ms ? &timeout : nullptr, &res), res, xsink)) {
                 if (cookie.bv_val) {
                     ber_memfree(cookie.bv_val);
                 }
-                if (res) {
-                    ldap_msgfree(res);
-                }
-                doLdapError("search", "ldap_search_ext", rc == 0 ? LDAP_TIMEOUT : rc, xsink);
+                assert(!res);
                 return nullptr;
             }
 
@@ -1733,7 +1753,7 @@ public:
         LDAPMessage* res = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult("add", "ldap_add_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), xsink)) {
+        if (checkLdapResult("add", "ldap_add_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
             assert(!res);
             return -1;
         }
@@ -1771,7 +1791,7 @@ public:
         LDAPMessage* res = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult("modify", "ldap_modify_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), xsink)) {
+        if (checkLdapResult("modify", "ldap_modify_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
             assert(!res);
             return -1;
         }
@@ -1805,7 +1825,7 @@ public:
         LDAPMessage* res = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult("del", "ldap_delete_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), xsink)) {
+        if (checkLdapResult("del", "ldap_delete_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
             assert(!res);
             return -1;
         }
@@ -1847,7 +1867,7 @@ public:
         LDAPMessage* res = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult("compare", "ldap_compare_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), xsink)) {
+        if (checkLdapResult("compare", "ldap_compare_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
             assert(!res);
             return false;
         }
@@ -1900,7 +1920,7 @@ public:
         LDAPMessage* res = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult("rename", "ldap_rename", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), xsink)) {
+        if (checkLdapResult("rename", "ldap_rename", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
             assert(!res);
             return -1;
         }
@@ -1942,7 +1962,7 @@ public:
         LDAPMessage* res = 0;
         TimeoutHelper timeout(my_timeout_ms);
 
-        if (checkLdapResult("passwd", "ldap_passwd", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), xsink)) {
+        if (checkLdapResult("passwd", "ldap_passwd", ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
             assert(!res);
             return -1;
         }
@@ -1987,7 +2007,7 @@ public:
 
         if (checkLdapResult("extendedOp", "ldap_extended_operation",
                 ldap_result(ldp, msgid, LDAP_MSG_ALL,
-                    my_timeout_ms ? &timeout : nullptr, &res), xsink)) {
+                    my_timeout_ms ? &timeout : nullptr, &res), res, xsink)) {
             assert(!res);
             return nullptr;
         }
@@ -2066,6 +2086,9 @@ public:
             ldap_set_option(ldp, LDAP_OPT_TIMEOUT, &timeout);
         }
 
+        if (referrals.check(xsink)) {
+            return nullptr;
+        }
         if (rc != LDAP_SUCCESS) {
             doLdapError("txnStart", "ldap_txn_start_s", rc, xsink);
             return nullptr;
@@ -2119,6 +2142,9 @@ public:
             ldap_set_option(ldp, LDAP_OPT_TIMEOUT, &timeout);
         }
 
+        if (referrals.check(xsink)) {
+            return -1;
+        }
         if (rc != LDAP_SUCCESS) {
             QoreStringNode* desc = getErrorText("txnEnd", "ldap_txn_end_s", rc);
             if (retidp > 0) {

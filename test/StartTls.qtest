@@ -18,12 +18,16 @@
 class StartTlsTest inherits QUnit::Test {
     private {
         TlsServer server();
+        # the servers that the referrals of the first one name
+        TlsServer other();
+        TlsServer third();
 
         const Login = {"binddn": "cn=user", "password": "secret", "starttls": True, "timeout": 20s};
         const StartTls = {"op": TlsServer::ExtendedRequest, "tls": False};
         const Bind = {"op": TlsServer::BindRequest, "tls": True};
         const Search = {"op": TlsServer::SearchRequest, "tls": True};
         const PlainSearch = {"op": TlsServer::SearchRequest, "tls": False};
+        const Modify = {"op": TlsServer::ModifyRequest, "tls": True};
         const AnySearch = {"base": "dc=test", "filter": "(objectClass=*)"};
     }
 
@@ -40,11 +44,19 @@ class StartTlsTest inherits QUnit::Test {
         addTestCase("a failed bind() leaves no connection without TLS", \failedBindTest());
         addTestCase("ldaps:// with the option", \ldapsTest());
         addTestCase("without the option", \plainTest());
+        addTestCase("referrals with the option", \referralTest());
+        addTestCase("referrals with ldaps:// and without TLS", \referralSchemeTest());
+        addTestCase("a referral that is refused", \refusedReferralTest());
+        addTestCase("a server of a referral with a wrong answer", \referralAnswerTest());
+        addTestCase("a referral with several URLs", \referralUrlsTest());
+        addTestCase("a sandbox that restricts the network", \sandboxTest());
         set_return_value(main());
     }
 
     globalTearDown() {
         server.stop();
+        other.stop();
+        third.stop();
     }
 
     private object getClient(*hash<auto> opts, *string uri) {
@@ -195,6 +207,232 @@ class StartTlsTest inherits QUnit::Test {
         assertEq((), server.getRequests());
     }
 
+    #! Resets the servers of the referrals, and lets the first one answer searches and changes with them
+    private startReferrals(list<string> uris, *hash<auto> other_how, *hash<auto> how) {
+        server.start({"references": uris} + how);
+        other.start(other_how);
+        third.start();
+    }
+
+    private checkModify(object ldap) {
+        ldap.modify("cn=x,dc=test", {"mod": "replace", "attr": "userPassword", "value": "new"});
+    }
+
+    referralTest() {
+        string uri = other.getUri() + "/dc=other";
+        startReferrals((uri,));
+        object ldap = getClient();
+        assertEq({"cn=entry": {"cn": "value"}}, ldap.search(AnySearch));
+        assertEq((StartTls, Bind, Search), other.getRequests(), "a search");
+        assertEq(("cn=user",), server.getLogins());
+        assertEq(("",), other.getLogins(), "without the login");
+
+        other.start();
+        assertEq({"cn=entry": {"cn": "value"}}, ldap.search(AnySearch + {"page-size": 10}));
+        assertEq((StartTls, Bind, Search), other.getRequests(), "a paged search");
+
+        other.start();
+        checkModify(ldap);
+        assertEq((StartTls, Bind, Modify), other.getRequests(), "a change");
+        assertTrue(ldap.isSecure());
+
+        # with the extension that asks for it, critical or not: the request is made once
+        foreach string ext in ("!StartTLS", "StartTLS", "1.3.6.1.4.1.1466.20037") {
+            startReferrals((uri + "????" + ext,));
+            ldap.search(AnySearch);
+            assertEq((StartTls, Bind, Search), other.getRequests(), ext);
+        }
+
+        # two at once
+        startReferrals((uri, third.getUri() + "/dc=third"));
+        ldap.search(AnySearch);
+        assertEq((StartTls, Bind, Search), other.getRequests());
+        assertEq((StartTls, Bind, Search), third.getRequests());
+
+        # one after the other
+        startReferrals((uri,), {"references": (third.getUri() + "/dc=third",)});
+        ldap.search(AnySearch);
+        assertEq((StartTls, Bind, Search), other.getRequests());
+        assertEq((StartTls, Bind, Search), third.getRequests());
+
+        # copies and new sessions
+        startReferrals((uri,));
+        ldap.copy().search(AnySearch);
+        assertEq((StartTls, Bind, Search), other.getRequests(), "copy()");
+        other.start();
+        ldap.bind(Login);
+        ldap.search(AnySearch);
+        assertEq((StartTls, Bind, Search), other.getRequests(), "bind()");
+
+        startReferrals((uri,));
+        assertEq({"cn=entry": {"cn": "value"}}, getClient({"no-referrals": True}).search(AnySearch));
+        assertEq((), other.getRequests(), "no-referrals");
+    }
+
+    referralSchemeTest() {
+        string uri = other.getUri() + "/dc=other";
+        # the first connection uses ldaps://, without the option
+        startReferrals((uri,), NOTHING, {"ldaps": True});
+        object ldap = getClient({"starttls": False}, sprintf("ldaps://127.0.0.1:%d", server.getPort()));
+        ldap.search(AnySearch);
+        assertEq((StartTls, Bind, Search), other.getRequests(), "ldaps:// to ldap://");
+
+        # to a server with ldaps://
+        startReferrals((sprintf("ldaps://127.0.0.1:%d/dc=other", other.getPort()),), {"ldaps": True});
+        ldap = getClient();
+        ldap.search(AnySearch);
+        assertEq((Bind, Search), other.getRequests(), "ldap:// to ldaps://");
+
+        # no TLS was asked for
+        startReferrals((uri,));
+        ldap = create_object("LdapClient", server.getUri());
+        ldap.search(AnySearch);
+        assertEq((Bind + {"tls": False}, PlainSearch), other.getRequests(), "without TLS");
+        # a server that cannot be reached is no error, as before
+        startReferrals(("ldaps://localhost:1/dc=other", "ldap://127.0.0.1:1/dc=other"));
+        assertEq({"cn=entry": {"cn": "value"}}, ldap.search(AnySearch));
+        assertEq({"cn=entry": {"cn": "value"}}, getClient().search(AnySearch));
+    }
+
+    #! A search and a change raise the exception at once, and nothing but the requests is sent
+    private assertRefused(string desc, list<hash<auto>> requests, string what, *hash<auto> opts) {
+        object ldap = getClient(opts);
+        date start = now_us();
+        desc = "cannot follow the referral to ldaps?://(127\\.0\\.0\\.1|localhost):\\d+: " + desc;
+        assertError("LDAP-ERROR", desc, sub () { ldap.search(AnySearch); }, what);
+        assertEq(requests, other.getRequests(), what);
+        assertError("LDAP-ERROR", desc, sub () { ldap.search(AnySearch + {"page-size": 10}); }, what);
+        assertError("LDAP-ERROR", desc, sub () { checkModify(ldap); }, what);
+        assertEq(requests + requests + requests, other.getRequests(), what);
+        assertLt(15s, now_us() - start, what);
+        # the session goes on
+        server.start();
+        assertEq({}, ldap.search(AnySearch));
+        assertTrue(ldap.isSecure());
+    }
+
+    refusedReferralTest() {
+        string uri = other.getUri() + "/dc=other";
+        foreach string ext in ("", "????!StartTLS") {
+            startReferrals((uri + ext,), {"code": 52});
+            assertRefused("the server refused the STARTTLS request with error code 52: Server is unavailable: no TLS$",
+                (StartTls,), "no STARTTLS" + ext);
+        }
+
+        startReferrals((sprintf("ldap://localhost:%d/dc=other", other.getPort()),));
+        assertRefused("TLS could not be started: .*hostname", (StartTls,), "a certificate for another host");
+        startReferrals((sprintf("ldaps://localhost:%d/dc=other", other.getPort()),), {"ldaps": True});
+        assertRefused("TLS could not be started: .*hostname", (), "a certificate for another host");
+
+        startReferrals((uri,), {"close": True});
+        assertRefused("the server closed the connection", (StartTls,), "closed");
+        startReferrals((uri,), {"silent": True});
+        assertRefused("timeout", (StartTls,), "silent", {"timeout": 300ms});
+        startReferrals((uri,), {"stall": True});
+        assertRefused("TLS could not be started", (StartTls,), "no handshake", {"timeout": 300ms});
+        # the timeout of bind() is for its own connection only
+        startReferrals((uri,), {"stall": True});
+        object ldap = getClient({"timeout": 300ms});
+        ldap.bind(Login, 20s);
+        date start = now_us();
+        assertError("LDAP-ERROR", "TLS could not be started", sub () { ldap.search(AnySearch); }, "after bind()");
+        assertLt(10s, now_us() - start);
+
+        # one of two
+        startReferrals((uri, third.getUri() + "/dc=third"), {"code": 52});
+        assertError("LDAP-ERROR", "referral to " + other.getUri() + ": ", sub () { getClient().search(AnySearch); },
+            "two servers");
+        assertEq((StartTls,), other.getRequests());
+        startReferrals((third.getUri() + "/dc=third", uri), {"code": 52});
+        assertError("LDAP-ERROR", "referral to " + other.getUri() + ": ", sub () { getClient().search(AnySearch); },
+            "two servers");
+        assertEq((StartTls,), other.getRequests());
+        assertEq((StartTls, Bind, Search), third.getRequests());
+
+        # the reason is kept when the next server cannot be reached
+        startReferrals((uri, "ldap://127.0.0.1:1/dc=x"), {"code": 52});
+        assertError("LDAP-ERROR", "referral to " + other.getUri() + ": ", sub () { getClient().search(AnySearch); },
+            "two servers, one is not there");
+
+        # the first connection uses ldaps://, without the option
+        startReferrals((uri,), {"code": 2}, {"ldaps": True});
+        assertError("LDAP-ERROR", "refused the STARTTLS request with error code 2: ", sub () {
+            getClient({"starttls": False}, sprintf("ldaps://127.0.0.1:%d", server.getPort())).search(AnySearch);
+        }, "ldaps:// to ldap://");
+        assertEq((StartTls,), other.getRequests());
+    }
+
+    referralAnswerTest() {
+        string no_answer = "did not answer the STARTTLS request$";
+        string no_message = "with an LDAP message$";
+        list<list<auto>> answers = (
+            # messageID 0 (notice of disconnection), another messageID, and another operation
+            (no_answer, <300c02010078070a010004000400>),
+            (no_answer, <300c02010278070a010004000400>),
+            (no_answer, <300c02010165070a010004000400>),
+            # incomplete, empty, and with a length that is too large in the message
+            (no_answer, <3003020101>),
+            (no_answer, <3000>),
+            (no_answer, <300c020101787f0a010004000400>),
+            # another protocol, too large, and lengths that LDAP does not allow
+            (no_message, <480c02010178070a010004000400>),
+            (no_message, <30847fffffff>),
+            (no_message, <3080>),
+            (no_message, <308901>),
+        );
+        string uri = other.getUri() + "/dc=other";
+        foreach list<auto> i in (answers) {
+            startReferrals((uri,), {"answer": i[1]});
+            assertError("LDAP-ERROR", sprintf("referral to %s: .*%s", other.getUri(), i[0]),
+                sub () { getClient().search(AnySearch); }, i[1].toHex());
+            assertEq((StartTls,), other.getRequests(), i[1].toHex());
+        }
+        # the long form of the lengths, and in pieces
+        foreach binary answer in (<3082000d0201017881070a010004000400>, <30840000000c02010178070a010004000400>) {
+            startReferrals((uri,), {"answer": answer, "pieces": True});
+            getClient().search(AnySearch);
+            assertEq((StartTls, Bind, Search), other.getRequests(), answer.toHex());
+        }
+    }
+
+    referralUrlsTest() {
+        list<string> uris = (other.getUri() + "/dc=other", third.getUri() + "/dc=third");
+        startReferrals(uris, {"code": 52});
+        object ldap = getClient();
+        checkModify(ldap);
+        assertEq((StartTls,), other.getRequests());
+        assertEq((StartTls, Bind, Modify), third.getRequests(), "the second one is used");
+
+        # nobody listens at the second one: the reason is the first one's
+        startReferrals((uris[0], "ldap://127.0.0.1:1/dc=x"), {"code": 52});
+        assertError("LDAP-ERROR", "referral to " + other.getUri() + ": ", sub () { checkModify(ldap); }, "none");
+        startReferrals(("ldap://127.0.0.1:1/dc=x", uris[0]), {"code": 52});
+        assertError("LDAP-ERROR", "referral to " + other.getUri() + ": ", sub () { checkModify(ldap); }, "none");
+    }
+
+    sandboxTest() {
+        # LDAP connections are refused where the network is restricted, also to an address that is allowed
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("127.0.0.1/32");
+        sm.addNetworkAllowedPort(server.getPort());
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse("%requires openldap
+            hash<auto> sub search(string uri, hash<auto> opts, hash<auto> search) {
+                LdapClient ldap(uri, opts);
+                return ldap.search(search);
+            }", "sandbox");
+        foreach bool tls in (True, False) {
+            startReferrals((other.getUri() + "/dc=other",));
+            assertError("NETWORK-ACCESS-DENIED", "LdapClient::constructor\\(\\): ", sub () {
+                p.callFunction("search", server.getUri(), Login + {"starttls": tls}, AnySearch);
+            }, "starttls: " + tls);
+            assertEq((), server.getRequests());
+            assertEq((), other.getRequests());
+        }
+    }
+
     plainTest() {
         server.start();
         object ldap = create_object("LdapClient", server.getUri());
@@ -213,12 +451,14 @@ class TlsServer {
         const BindRequest = 0x60;
         const UnbindRequest = 0x42;
         const SearchRequest = 0x63;
+        const ModifyRequest = 0x66;
         const ExtendedRequest = 0x77;
     }
 
     private {
         # the tags of the responses by request
         const Responses = {BindRequest.toString(): 0x61, SearchRequest.toString(): 0x65,
+            ModifyRequest.toString(): 0x67,
             ExtendedRequest.toString(): 0x78};
 
         Socket listener();
@@ -230,6 +470,7 @@ class TlsServer {
         bool stopped = False;
         hash<auto> how = {};
         list<hash<auto>> requests = ();
+        list<string> logins = ();
     }
 
     constructor() {
@@ -256,11 +497,22 @@ class TlsServer {
         - \c stall: the server does not take part in the TLS handshake
         - \c close: the connection is closed instead
         - \c ldaps: connections use TLS from the start
+        - \c references: the URLs that searches are answered with, after an entry, as one reference each, and changes
+          as one referral
+        - \c answer: the answer to STARTTLS
+        - \c pieces: the answer is sent byte by byte
     */
     start(*hash<auto> how) {
         AutoLock al(m);
         self.how = how ?? {};
         requests = ();
+        logins = ();
+    }
+
+    #! Returns the names of the logins since the last call of start()
+    list<string> getLogins() {
+        AutoLock al(m);
+        return logins;
     }
 
     #! Returns the requests since the last call of start(): the operation, and if it came over TLS
@@ -325,9 +577,17 @@ class TlsServer {
                 if (op == UnbindRequest) {
                     return;
                 }
+                list<string> references;
                 {
                     AutoLock al(m);
                     requests += {"op": op, "tls": tls};
+                    # start() changes these for open connections as well
+                    references = how.references ?? ();
+                    if (op == BindRequest) {
+                        # after the version
+                        binary login = request.substr(id.size() + 5);
+                        logins += login[1] ? login.substr(2, login[1]).toString("utf8") : "";
+                    }
                 }
                 int result = 0;
                 if (op == ExtendedRequest && !tls) {
@@ -338,15 +598,39 @@ class TlsServer {
                         return;
                     }
                     result = first ? h.code ?? 0 : 1;
+                    if (h.answer) {
+                        if (h.pieces) {
+                            for (int i = 0; i < h.answer.size(); ++i) {
+                                s.send(h.answer.substr(i, 1));
+                            }
+                            secure();
+                            continue;
+                        }
+                        s.send(h.answer);
+                        continue;
+                    }
                 }
                 *int tag = Responses{op};
                 if (!tag) {
                     return;
                 }
                 # resultCode, matchedDN and diagnosticMessage
-                binary response = <0a01> + TlsServer::byte(result) + <04000400>;
-                response = id + TlsServer::byte(tag) + TlsServer::byte(response.size()) + response;
-                s.send(<30> + TlsServer::byte(response.size()) + response);
+                binary end = <04000400>;
+                if (result) {
+                    end = <0400> + TlsServer::str("no TLS");
+                } else if (references && op == SearchRequest && request[id.size() + 3]) {
+                    # not for the search of the root DSE; an entry with one attribute, and the references
+                    s.send(TlsServer::ber(0x30, id + TlsServer::ber(0x64, TlsServer::str("cn=entry")
+                        + TlsServer::ber(0x30, TlsServer::ber(0x30, TlsServer::str("cn")
+                            + TlsServer::ber(0x31, TlsServer::str("value")))))));
+                    foreach string uri in (references) {
+                        s.send(TlsServer::ber(0x30, id + TlsServer::ber(0x73, TlsServer::str(uri))));
+                    }
+                } else if (references && op == ModifyRequest) {
+                    result = 10;
+                    end += TlsServer::ber(0xa3, foldl $1 + $2, (map TlsServer::str($1), references));
+                }
+                s.send(TlsServer::ber(0x30, id + TlsServer::ber(tag, <0a01> + TlsServer::byte(result) + end)));
                 if (op == ExtendedRequest && !tls && !result) {
                     secure();
                 }
@@ -362,6 +646,16 @@ class TlsServer {
 
     private static binary byte(int i) {
         return parse_hex_string(sprintf("%02x", i));
+    }
+
+    private static binary str(string s) {
+        return TlsServer::ber(0x04, binary(s));
+    }
+
+    private static binary ber(int tag, binary value) {
+        int size = value.size();
+        return TlsServer::byte(tag)
+            + (size < 0x80 ? TlsServer::byte(size) : <82> + parse_hex_string(sprintf("%04x", size))) + value;
     }
 
     #! Reads one message, and returns what is in it

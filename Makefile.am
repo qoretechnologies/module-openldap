@@ -5,7 +5,7 @@ AUTOMAKE_OPTIONS = foreign
 
 SUBDIRS = src
 
-noinst_HEADERS = src/QoreLdapClient.h
+noinst_HEADERS = src/LdapReferrals.h src/QoreLdapClient.h
 
 USER_MODULES = qlib/LdapHelper.qm qlib/LdapConnectionPool.qm
 

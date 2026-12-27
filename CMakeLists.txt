@@ -156,7 +156,7 @@ check_cxx_compiler_flag(-fvisibility=hidden HAVE_GCC_VISIBILITY)
 
 configure_file(${CMAKE_SOURCE_DIR}/cmake/config.h.cmake config.h)
 
-set(CPP_SRC src/openldap-module.cpp)
+set(CPP_SRC src/LdapReferrals.cpp src/openldap-module.cpp)
 set(QPP_SRC src/QC_LdapClient.qpp)
 set(module_name openldap)
 

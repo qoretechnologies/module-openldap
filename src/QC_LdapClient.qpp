@@ -298,8 +298,8 @@ my LdapClient $ldap("ldaps://ldap.example.com:389", ("starttls": True, "timeout"
     - \c binddn: the dinstinguished name to use to bind to the LDAP server
     - \c password: the password to use for the connection
     - \c timeout: the default timeout for ldap operations; note that like all %Qore functions and methods taking timeout values, a relative date/time value can be used to make the units clear (i.e. \c 20s = twenty seconds, etc.); integers are treated as values in milliseconds, relative date/time values have a maximum resolution of 1 millisecond
-    - \c no-referrals: (boolean) do not follow referrals (the default is to follow referrals)
-    - \c starttls: (boolean) if set, then a \c STARTTLS command will be executed if a secure connection is not already established; note that setting this option will ensure a secure connection to the servers given in the URI, regardless of the scheme.  If a secure connection has already been established (for example by using a \c "ldaps" scheme in the URI), then this parameter is ignored; if the \c STARTTLS command fails, then an \c LDAP-ERROR exception is raised and the connection is closed: there is no fallback to a connection to these servers without TLS
+    - \c no-referrals: (boolean) do not follow referrals (the default is to follow referrals; the login is not sent to the other servers)
+    - \c starttls: (boolean) if set, then a \c STARTTLS command will be executed if a secure connection is not already established; note that setting this option will ensure secure connections regardless of the scheme in the URI; connections that follow a referral use the same TLS settings.  If a secure connection has already been established (for example by using a \c "ldaps" scheme in the URI), then this parameter is ignored; if the \c STARTTLS command fails, then an \c LDAP-ERROR exception is raised and the connection is closed: there is no fallback to a connection without TLS
     - \c "binary-attributes": an optional list of attribute names that should be returned as binary data (type \c binary) in search results; these are in addition to the built-in list of known binary attributes (e.g., \c "jpegPhoto", \c "userCertificate", \c "objectGUID", etc.)
     - \c "all-binary": (boolean) if set, then all attribute values in search results are returned as binary data
 
@@ -433,7 +433,7 @@ my hash $h = $ldap.search(("base": "dc=example,dc=cp,", "filter": "(objectClass=
     @throw LDAP-ERROR an error occurred performing the search
     @throw LDAP-RESULT-ERROR the server refused the search or ended it before all entries were returned (ex: no such search base, insufficient access, or the size or time limit was exceeded); no entries are returned in this case; the exception argument is the LDAP result code (see @ref ldap_result_constants); this also happens if the library follows a reference to another server and that server refuses the search: set the \c no-referrals option of the client if the entries of other servers are not needed
 
-    @note A reference to another server that is not followed is not reported: with the \c no-referrals option, or if the other server cannot be reached, the search counts as complete, and only the entries of the server that was asked are returned
+    @note A reference to another server that is not followed is not reported: with the \c no-referrals option, or if the other server cannot be reached, the search counts as complete, and only the entries of the server that was asked are returned; if the other server does not support the same TLS settings, the search raises an exception
     @throw LDAP-CONTROL-ERROR invalid control specification
     @throw ENCODING-CONVERSION-ERROR this exception could be thrown if there is an error converting any string's encoding to UTF-8 before sending to the server
  */
