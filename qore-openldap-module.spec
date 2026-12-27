@@ -11,8 +11,8 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-openldap-module
-Version: 2.0
-Release: 2%{?dist}
+Version: 2.0.1
+Release: 1%{?dist}
 Summary: LDAP, SASL and directory tools for Qore
 License: MIT
 URL: https://github.com/qoretechnologies/module-openldap
@@ -118,6 +118,9 @@ python3 -B -W error rpm/run-tests.py --build-dir "$PWD/build"
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Sun Dec 27 2026 David Nichols <david@qore.org> - 2.0.1-1
+- Update to version 2.0.1 (search result code checking, LdapHelper/LdapConnectionPool 1.0.1).
+
 * Fri Oct 02 2026 David Nichols <david@qore.org> - 2.0-2
 - Package six compiled/source helpers, compiler metadata and all seven CLI tools.
 - Test private LDAP, SASL, transactions, verified StartTLS and command-line tools.

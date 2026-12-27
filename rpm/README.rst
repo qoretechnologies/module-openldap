@@ -12,7 +12,7 @@ System OpenLDAP and Cyrus SASL supply the protocol implementations.
 From qore-packaging, prepare a clean, committed source bundle::
 
     python3 tools/packaging.py prepare --repo ../module-openldap --ref COMMIT \
-      --name qore-openldap-module --version 2.0 \
+      --name qore-openldap-module --version 2.0.1 \
       --spec qore-openldap-module.spec --exclude m4/acx_pthread.m4 \
       --output work/openldap-source
     python3 tools/build-local.py --source work/openldap-source \
