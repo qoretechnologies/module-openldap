@@ -4,7 +4,7 @@ project(qore-openldap-module)
 
 set (VERSION_MAJOR 2)
 set (VERSION_MINOR 0)
-set (VERSION_PATCH 0)
+set (VERSION_PATCH 1)
 
 if (${VERSION_PATCH})
     set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
