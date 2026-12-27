@@ -29,6 +29,8 @@ class StartTlsTest inherits QUnit::Test {
         const PlainSearch = {"op": TlsServer::SearchRequest, "tls": False};
         const Modify = {"op": TlsServer::ModifyRequest, "tls": True};
         const AnySearch = {"base": "dc=test", "filter": "(objectClass=*)"};
+        # with OpenSSL, libldap gives the reason; with GnuTLS, it asks for the text of a code that is not one of GnuTLS
+        const OtherHost = "(.*hostname|\\(unknown error code\\))";
     }
 
     constructor() : Test("LDAP STARTTLS test", "1.0", \ARGV) {
@@ -377,9 +379,9 @@ class StartTlsTest inherits QUnit::Test {
         }
 
         startReferrals((sprintf("ldap://localhost:%d/dc=other", other.getPort()),));
-        assertRefused("TLS could not be started: .*hostname", (StartTls,), "a certificate for another host");
+        assertRefused("TLS could not be started: " + OtherHost, (StartTls,), "a certificate for another host");
         startReferrals((sprintf("ldaps://localhost:%d/dc=other", other.getPort()),), {"ldaps": True});
-        assertRefused("TLS could not be started: .*hostname", (), "a certificate for another host");
+        assertRefused("TLS could not be started: " + OtherHost, (), "a certificate for another host");
 
         startReferrals((uri,), {"close": True});
         assertRefused("the server closed the connection", (StartTls,), "closed");
