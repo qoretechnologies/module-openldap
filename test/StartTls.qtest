@@ -33,6 +33,8 @@ class StartTlsTest inherits QUnit::Test {
 
     constructor() : Test("LDAP STARTTLS test", "1.0", \ARGV) {
         setenv("LDAPTLS_CACERT", TlsServer::PemFile);
+        # as BASE in ldap.conf
+        setenv("LDAPBASE", "dc=configured");
         load_module("openldap");
 
         addTestCase("STARTTLS is the first request", \firstTest());
@@ -438,6 +440,7 @@ class StartTlsTest inherits QUnit::Test {
         object ldap = create_object("LdapClient", server.getUri());
         assertFalse(ldap.isSecure());
         assertEq((PlainSearch,), server.getRequests(), "the connection is tried with a search");
+        assertEq(("",), server.getBases(), "of the root DSE, not of the base in the configuration of the library");
     }
 }
 
@@ -471,6 +474,7 @@ class TlsServer {
         hash<auto> how = {};
         list<hash<auto>> requests = ();
         list<string> logins = ();
+        list<string> bases = ();
     }
 
     constructor() {
@@ -507,6 +511,13 @@ class TlsServer {
         self.how = how ?? {};
         requests = ();
         logins = ();
+        bases = ();
+    }
+
+    #! Returns the bases of the searches since the last call of start()
+    list<string> getBases() {
+        AutoLock al(m);
+        return bases;
     }
 
     #! Returns the names of the logins since the last call of start()
@@ -587,6 +598,9 @@ class TlsServer {
                         # after the version
                         binary login = request.substr(id.size() + 5);
                         logins += login[1] ? login.substr(2, login[1]).toString("utf8") : "";
+                    } else if (op == SearchRequest) {
+                        binary base = request.substr(id.size() + 2);
+                        bases += base[1] ? base.substr(2, base[1]).toString("utf8") : "";
                     }
                 }
                 int result = 0;

@@ -1037,9 +1037,10 @@ protected:
             return startTlsIntern(xsink, m, my_timeout_ms);
         }
 
-        // check the connection to the server with an empty search request and ignore the result
+        // check the connection to the server with a search of the root DSE and ignore the result; without a base,
+        // libldap takes the one of its configuration
         int msgid;
-        if (checkLdapError(m, "ldap_search_ext", ldap_search_ext(ldp, 0, LDAP_SCOPE_BASE, 0, 0, 0, 0, 0, 0, 0, &msgid), xsink))
+        if (checkLdapError(m, "ldap_search_ext", ldap_search_ext(ldp, "", LDAP_SCOPE_BASE, 0, 0, 0, 0, 0, 0, 0, &msgid), xsink))
             return -1;
         LDAPMessage* res = 0;
         if (checkLdapResult(m, "ldap_search_ext", ldap_result(ldp, msgid, LDAP_MSG_ALL, &timeout, &res), res, xsink)) {

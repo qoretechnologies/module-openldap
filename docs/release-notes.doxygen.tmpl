@@ -38,6 +38,7 @@
       client if the references are not needed, for example in searches from the root of an Active Directory domain
     - The timeout also applies to connecting to the server and to the TLS handshake; before, a server that did not
       complete the handshake blocked @ref OpenLdap::LdapClient "LdapClient" without a limit
+    - The search that checks a new connection without TLS does not use the search base of the library's configuration
     - A search raises an \c LDAP-ERROR exception if the paged results control of the server cannot be read; before, the
       page was taken for the last one
     - @ref LdapUrl decodes percent-encoded characters, and raises an \c LDAP-URL-ERROR exception for a host with
