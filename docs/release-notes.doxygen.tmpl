@@ -43,6 +43,7 @@
     - @ref LdapUrl decodes percent-encoded characters, and raises an \c LDAP-URL-ERROR exception for a host with
       characters that are delimiters in a URL; @ref LdapDn::escape() escapes the character 0, and @ref LdapDn
       accepts characters outside ASCII
+    - @ref LdapUrl::getServerUri() and @ref LdapUrl::toString() put an IPv6 address into brackets
     - @ref ActiveDirectoryClient::getRangedAttribute() raises an \c LDAP-AD-ERROR exception if the number of values that
       the server returned does not agree with the range
     - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval, such as

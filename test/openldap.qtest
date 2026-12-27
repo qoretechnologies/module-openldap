@@ -3329,6 +3329,24 @@ string sub method_variable_null(LdapClient ldap, string base) {
             LdapUrl url("ldap://[fe80::1]/dc=test");
             assertEq("fe80::1", url.host);
             assertFalse(exists url.port);
+            assertEq("ldap://[fe80::1]", url.getServerUri());
+        }
+
+        # the address is put into brackets again; a zone has an encoded percent sign (RFC 6874)
+        foreach string server in ("ldap://[::1]", "ldap://[::1]:389", "ldaps://[fe80::1%25eth0]:636") {
+            LdapUrl url(server + "/dc=test");
+            assertEq(server, url.getServerUri());
+            assertEq(server + "/dc=test", url.toString());
+            assertEq(url.host, new LdapUrl(url.toString()).host);
+        }
+        assertEq("fe80::1%eth0", new LdapUrl("ldap://[fe80::1%25eth0]/").host);
+
+        # no closing bracket, no address, and no port after the bracket
+        foreach string host in ("[", "[::1", "[::1:389", "[]", "[]:389", "[::1]x", "[::1]389", "[::1]:", "[::1]:x",
+                "[::1]:389x", "[::1]]", "[[::1]]") {
+            foreach string path in ("", "/", "/dc=x") {
+                assertThrows("LDAP-URL-ERROR", "host", sub () { new LdapUrl("ldap://" + host + path); });
+            }
         }
     }
 

@@ -58,6 +58,7 @@ module LdapHelper {
     - added @ref LdapFilter::escape() to use any value in a search filter
     - @ref LdapUrl decodes percent-encoded characters, and @ref LdapUrl::toString() encodes them; invalid encodings
       and hosts with characters that are delimiters in a URL raise an exception
+    - @ref LdapUrl::getServerUri() and @ref LdapUrl::toString() put an IPv6 address into brackets
     - @ref LdapDn::escape() escapes the character 0
     - @ref LdapDn accepts characters outside ASCII; before, its constructor, @ref LdapDn::escape(), and
       @ref LdapDn::unescape() raised an exception
@@ -1107,7 +1108,8 @@ public class LdapUrl {
 
         @throw LDAP-URL-ERROR invalid URL format, including a percent sign without two hexadecimal digits, encoded bytes
         that are not valid UTF-8, an encoded character 0, and a host with a space or one of the characters
-        <tt>/ ? # , [ ]</tt>, also if they are encoded
+        <tt>/ ? # , [ ]</tt>, also if they are encoded, and an IPv6 address without a closing bracket or followed by
+        anything but a port
     */
     constructor(string url) {
         parse(url);
@@ -1117,7 +1119,7 @@ public class LdapUrl {
     string toString() {
         string result = scheme + "://";
         if (exists host) {
-            result += host;
+            result += getUriHost();
         }
         if (exists port) {
             result += ":" + string(port);
@@ -1174,11 +1176,17 @@ public class LdapUrl {
 
     #! Returns the server URI (scheme://host[:port])
     string getServerUri() {
-        string result = scheme + "://" + host;
+        string result = scheme + "://" + getUriHost();
         if (exists port) {
             result += ":" + string(port);
         }
         return result;
+    }
+
+    #! Returns the host as in a URL: an IPv6 address is in brackets
+    private string getUriHost() {
+        string str = replace(host, "%", "%25");
+        return host.find(":") >= 0 ? "[" + str + "]" : str;
     }
 
     private parse(string url) {
@@ -1207,12 +1215,13 @@ public class LdapUrl {
         # parse host[:port]
         if (host_part =~ /^\[/) {
             # IPv6 address
-            int bracket = host_part.find("]");
-            if (bracket > 0) {
-                host = LdapUrl::decode(host_part.substr(1, bracket - 1));
-                if (bracket + 1 < host_part.size() && host_part[bracket + 1] == ":") {
-                    port = int(host_part.substr(bracket + 2));
-                }
+            *list<*string> addr = host_part =~ x/^\[([^\]]+)\](?::([0-9]+))?$/;
+            if (!addr) {
+                throw "LDAP-URL-ERROR", sprintf("invalid IPv6 host in LDAP URL: %y", host_part);
+            }
+            host = LdapUrl::decode(addr[0]);
+            if (exists addr[1]) {
+                port = int(addr[1]);
             }
         } else {
             int colon = host_part.rfind(":");
