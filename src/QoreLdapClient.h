@@ -1504,7 +1504,13 @@ public:
         }
     }
 
-    DLLLOCAL QoreHashNode* searchPaged(ExceptionSink* xsink, const QoreStringNode* base, int scope, const QoreStringNode* filter, const QoreListNode* attrl = 0, bool attrsonly = false, int page_size = 500, int my_timeout_ms = 0, const QoreListNode* extra_controls = nullptr, const strset_t* search_binary = nullptr) {
+    //! makes a paged search (RFC 2696) and returns the entries of all pages, or of one page
+    /** @param page_cookie if not nullptr, only one page is read: the one that this cookie of the page before stands for,
+        or the first one if it is empty
+        @param next_cookie set if \a page_cookie is not nullptr: the cookie for the next page; empty after the last one
+    */
+    DLLLOCAL QoreHashNode* searchPaged(ExceptionSink* xsink, const QoreStringNode* base, int scope, const QoreStringNode* filter, const QoreListNode* attrl = 0, bool attrsonly = false, int page_size = 500, int my_timeout_ms = 0, const QoreListNode* extra_controls = nullptr, const strset_t* search_binary = nullptr,
+            const BinaryNode* page_cookie = nullptr, SimpleRefHolder<BinaryNode>* next_cookie = nullptr) {
         // convert strings to UTF-8 if necessary
         QoreStringValueHelper bstr(base, QCS_UTF8, xsink);
         if (*xsink) {
@@ -1535,6 +1541,14 @@ public:
         ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
         int entry_index = 0;
         struct berval cookie = {0, nullptr};
+        if (page_cookie && page_cookie->size()) {
+            struct berval bv = {page_cookie->size(),
+                const_cast<char*>(static_cast<const char*>(page_cookie->getPtr()))};
+            if (!ber_dupbv(&cookie, &bv)) {
+                doLdapError("search", "ber_dupbv", LDAP_NO_MEMORY, xsink);
+                return nullptr;
+            }
+        }
 
         do {
             // check for cancellation between pages
@@ -1631,7 +1645,14 @@ public:
                 ldap_controls_free(resp_ctrls);
             }
             // an error while the entries were read ends the search
-        } while (!*xsink && cookie.bv_val && cookie.bv_len > 0);
+        } while (!*xsink && !page_cookie && cookie.bv_val && cookie.bv_len > 0);
+
+        if (page_cookie) {
+            *next_cookie = new BinaryNode;
+            if (cookie.bv_val) {
+                (*next_cookie)->append(cookie.bv_val, cookie.bv_len);
+            }
+        }
 
         if (cookie.bv_val) {
             ber_memfree(cookie.bv_val);

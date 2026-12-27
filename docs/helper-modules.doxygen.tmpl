@@ -55,6 +55,7 @@ pool.release(ldap);
 
     - \c LdapEntry — object-oriented wrapper for LDAP entries
     - \c LdapSearchIterator — iterator for efficient result processing
+    - \c LdapPagedSearchIterator — iterator that reads the entries page by page, for results of any size
     - \c LdapDn — RFC 4514-compliant Distinguished Name parser with escaping support
     - \c LdapFilter — escaping of values in RFC 4515 search filters
     - \c LdapClientHelper — extended client with convenience methods (including \c whoAmI())
@@ -93,6 +94,15 @@ LdapSearchIterator iter = helper.searchIterator({
 });
 while (iter.next()) {
     LdapEntry e = iter.getValue();
+    printf("Found: %s\n", e.dn);
+}
+
+# Iterate over any number of entries: only one page is in memory
+foreach LdapEntry e in (helper.pagedSearchIterator({
+    "base": "dc=example,dc=com",
+    "filter": "(objectClass=*)",
+    "page-size": 1000,
+})) {
     printf("Found: %s\n", e.dn);
 }
 

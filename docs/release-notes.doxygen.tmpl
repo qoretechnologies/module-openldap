@@ -9,6 +9,10 @@
     @subsection openldap_rel202_features New Features
 
     - Added @ref LdapFilter::escape() to @ref ldaphelperintro "LdapHelper" to use any value in a search filter
+    - Added @ref LdapPagedSearchIterator and @ref LdapClientHelper::pagedSearchIterator() to
+      @ref ldaphelperintro "LdapHelper" to iterate over any number of entries with only one page of them in memory; they
+      use the new \c page-cookie option of @ref OpenLdap::LdapClient::search() "LdapClient::search()", which returns one
+      page of a paged search
 
     @subsection openldap_rel202_fixes Bug Fixes
 

@@ -39,6 +39,10 @@ class SearchResultTest inherits QUnit::Test {
         addTestCase("a refused search", \refusedTest());
         addTestCase("a search that ends early", \incompleteTest());
         addTestCase("a paged search", \pagedTest());
+        addTestCase("one page of a paged search", \onePageTest());
+        addTestCase("LdapPagedSearchIterator", \pagedIteratorTest());
+        addTestCase("LdapPagedSearchIterator ends the search", \pagedIteratorEndTest());
+        addTestCase("LdapPagedSearchIterator errors", \pagedIteratorErrorTest());
         addTestCase("references beside the entries", \referenceTest());
         addTestCase("a reference that cannot be followed", \lostReferenceTest());
         addTestCase("a referral as the answer", \referralTest());
@@ -133,6 +137,188 @@ class SearchResultTest inherits QUnit::Test {
                 SearchResultTest::search(ldap, {"page-size": 2}));
             assertEq(i.asked, server.getCookies().size(), "no page is asked for after the refused one");
             assertUsable(ldap, "paged");
+        }
+    }
+
+    onePageTest() {
+        LdapClient ldap = getClient();
+        hash<auto> opts = {"base": Base, "filter": "(objectClass=*)", "page-size": 2};
+        # the cookie is binary data
+        binary cookie = <00ff01>;
+        server.answer(({"entries": ("cn=a", "cn=b"), "result": Success, "cookie": cookie},
+            {"entries": ("cn=c",), "result": Success, "cookie": binary()}));
+        assertEq({"entries": {"cn=a": {"cn": "value"}, "cn=b": {"cn": "value"}}, "cookie": cookie},
+            ldap.search(opts + {"page-cookie": binary()}));
+        assertEq({"entries": {"cn=c": {"cn": "value"}}, "cookie": binary()},
+            ldap.search(opts + {"page-cookie": cookie}));
+        # a server without paged results
+        assertEq({"entries": {}, "cookie": binary()}, ldap.search(opts + {"page-cookie": binary()}));
+        assertEq(({"size": 2, "cookie": binary()}, {"size": 2, "cookie": cookie}, {"size": 2, "cookie": binary()}),
+            server.getPages());
+
+        server.answer(());
+        foreach hash<auto> bad in ({"page-cookie": "x"}, {"page-cookie": binary(), "page-size": 0},
+                {"page-cookie": binary(), "page-size": NOTHING}, {"page-cookie": <01>, "page-size": -1}) {
+            assertThrows("LDAP-SEARCH-ERROR", \ldap.search(), opts + bad);
+        }
+        assertEq((), server.getPages());
+    }
+
+    #! Returns the pages of a search with the given numbers of entries
+    private static list<hash<auto>> getPages(softlist<int> sizes) {
+        list<hash<auto>> rv = ();
+        int n = 0;
+        foreach int size in (sizes) {
+            rv += {
+                "entries": (map sprintf("cn=%d", n++), xrange(size)),
+                "result": Success,
+                "cookie": $# < sizes.size() - 1 ? sprintf("page-%d", $# + 2) : "",
+            };
+        }
+        return rv;
+    }
+
+    pagedIteratorTest() {
+        LdapClientHelper helper(getClient());
+        hash<auto> opts = {"base": Base, "filter": "(objectClass=*)", "attributes": "cn", "page-size": 3};
+
+        # several pages, no entries, one page that is not full, and pages without entries
+        foreach list<int> sizes in ((3, 3, 1), (3, 3), (0,), (2,), (0, 3, 0, 0, 1, 0)) {
+            server.answer(SearchResultTest::getPages(sizes));
+            list<string> found = ();
+            foreach LdapEntry entry in (helper.pagedSearchIterator(opts)) {
+                found += entry.dn;
+                assertEq("value", entry.getAttributeString("cn"));
+            }
+            int count = foldl $1 + $2, sizes;
+            assertEq((map sprintf("cn=%d", $1), xrange(count)), found, sprintf("%y", sizes));
+            # all pages were read, so there is no search to end
+            assertEq(sizes.size(), server.getPages().size());
+            assertEq((map ("cn",), sizes), server.getAttributes());
+        }
+
+        # a page is only read when it is needed
+        server.answer(SearchResultTest::getPages((3, 3, 3, 1)));
+        LdapPagedSearchIterator i(helper.getClient(), opts);
+        assertEq(0, server.getPages().size());
+        assertFalse(i.valid());
+        assertThrows("ITERATOR-ERROR", \i.getValue());
+        for (int n = 0; n < 10; ++n) {
+            assertTrue(i.next());
+            assertTrue(i.valid());
+            assertEq(sprintf("cn=%d", n), i.getValue().dn);
+            assertEq(n / 3 + 1, server.getPages().size());
+        }
+        # the end
+        for (int n = 0; n < 2; ++n) {
+            assertFalse(i.next());
+            assertFalse(i.valid());
+            assertThrows("ITERATOR-ERROR", \i.getValue());
+        }
+        assertEq(({"size": 3, "cookie": binary()}, {"size": 3, "cookie": binary("page-2")},
+            {"size": 3, "cookie": binary("page-3")}, {"size": 3, "cookie": binary("page-4")}), server.getPages());
+        # a new search
+        server.answer(SearchResultTest::getPages(1));
+        i.reset();
+        assertEq(("cn=0",), (map $1.dn, i));
+
+        # the default page size
+        server.answer(());
+        assertFalse(helper.pagedSearchIterator(opts - "page-size").next());
+        assertEq(LdapPagedSearchIterator::DefaultPageSize, server.getPages()[0].size);
+        # a search between two pages
+        server.answer(SearchResultTest::getPages((3, 1)));
+        i = new LdapPagedSearchIterator(helper.getClient(), opts);
+        assertTrue(i.next());
+        assertUsable(helper.getClient(), "between");
+        server.answer(({"entries": ("cn=last",), "result": Success, "cookie": ""},));
+        assertEq(("cn=1", "cn=2", "cn=last"), (map $1.dn, i));
+    }
+
+    pagedIteratorEndTest() {
+        LdapClient ldap = getClient();
+        hash<auto> opts = {"base": Base, "filter": "(objectClass=*)", "page-size": 3};
+        list<hash<auto>> ended = ({"size": 3, "cookie": binary()}, {"size": 0, "cookie": binary("page-2")});
+
+        # left early
+        server.answer(SearchResultTest::getPages((3, 3)));
+        foreach LdapEntry entry in (new LdapPagedSearchIterator(ldap, opts)) {
+            break;
+        }
+        assertEq(ended, server.getPages(), "the search is ended with a page size of 0");
+        assertUsable(ldap, "ended");
+
+        # a cookie of more than 127 bytes
+        string cookie = strmul("c", 300);
+        server.answer((SearchResultTest::getPages(3)[0] + {"cookie": cookie}, {"result": Success}));
+        foreach LdapEntry entry in (new LdapPagedSearchIterator(ldap, opts)) {
+            break;
+        }
+        assertEq({"size": 0, "cookie": binary(cookie)}, server.getPages()[1]);
+        assertUsable(ldap, "ended");
+
+        # reset() also ends it
+        server.answer(SearchResultTest::getPages((3, 3)));
+        LdapPagedSearchIterator i(ldap, opts);
+        i.next();
+        i.reset();
+        assertEq(ended, server.getPages());
+        # nothing to end: no search yet, or its last page was read
+        delete i;
+        assertEq(ended, server.getPages());
+        server.answer(SearchResultTest::getPages(3));
+        i = new LdapPagedSearchIterator(ldap, opts);
+        i.next();
+        delete i;
+        assertEq(1, server.getPages().size());
+
+        # the destructor raises no exception: refused, or the client is gone
+        server.answer((SearchResultTest::getPages((3, 3))[0], {"result": NoAccess}));
+        i = new LdapPagedSearchIterator(ldap, opts);
+        i.next();
+        delete i;
+        assertEq(ended, server.getPages());
+        assertUsable(ldap, "refused end");
+        LdapClient ldap2 = getClient();
+        server.answer(SearchResultTest::getPages((3, 3)));
+        i = new LdapPagedSearchIterator(ldap2, opts);
+        i.next();
+        delete ldap2;
+        delete i;
+        assertEq(1, server.getPages().size());
+
+        # a copy would continue the same search
+        server.answer(SearchResultTest::getPages((3, 1)));
+        i = new LdapPagedSearchIterator(ldap, opts);
+        i.next();
+        assertThrows("COPY-ERROR", sub () { i.copy(); });
+        assertEq(1, server.getPages().size(), "the search is not ended");
+        assertEq(("cn=1", "cn=2", "cn=3"), (map $1.dn, i));
+    }
+
+    pagedIteratorErrorTest() {
+        LdapClient ldap = getClient();
+        hash<auto> opts = {"base": Base, "filter": "(objectClass=*)", "page-size": 3};
+        foreach int size in (0, -1) {
+            assertThrows("LDAP-SEARCH-ERROR",
+                sub () { new LdapPagedSearchIterator(ldap, opts + {"page-size": size}); });
+        }
+
+        # the first page, and a later one
+        foreach int good in (0, 2) {
+            server.answer((good ? SearchResultTest::getPages((3, 3, 3))[0..(good - 1)] : ()) + {"result": NoAccess});
+            LdapPagedSearchIterator i(ldap, opts);
+            for (int n = 0; n < good * 3; ++n) {
+                assertTrue(i.next());
+            }
+            assertThrows("LDAP-RESULT-ERROR", \i.next());
+            # it has ended: neither the entry before nor another one is returned
+            assertFalse(i.valid());
+            assertThrows("ITERATOR-ERROR", \i.getValue());
+            assertFalse(i.next());
+            delete i;
+            assertEq(good + 1, server.getPages().size(), "no search is made after the error");
+            assertUsable(ldap, "error");
         }
     }
 
@@ -401,6 +587,8 @@ class FakeLdapServer {
         list<hash<auto>> answers = ();
         #! the cookies in the paged results controls of the searches since the last call of answer()
         list<string> cookies = ();
+        #! the page sizes and cookies in them
+        list<hash<auto>> pages = ();
         #! the search bases since then
         list<string> bases = ();
         #! the requested attributes since then
@@ -443,6 +631,7 @@ class FakeLdapServer {
         AutoLock al(m);
         self.answers = answers;
         cookies = ();
+        pages = ();
         bases = ();
         attributes = ();
     }
@@ -455,6 +644,11 @@ class FakeLdapServer {
     list<list<string>> getAttributes() {
         AutoLock al(m);
         return attributes;
+    }
+
+    list<hash<auto>> getPages() {
+        AutoLock al(m);
+        return pages;
     }
 
     list<string> getCookies() {
@@ -536,7 +730,9 @@ class FakeLdapServer {
             bases += FakeLdapServer::next(op, \pos).value.toString("utf8");
             attributes[attributes.size()] = FakeLdapServer::getAttributes(op, pos);
             if (controls) {
-                cookies += FakeLdapServer::getCookie(controls);
+                hash<auto> page = FakeLdapServer::getPage(controls);
+                pages += page;
+                cookies += page.cookie.toString("utf8");
             }
             if (answers) {
                 a = shift answers;
@@ -560,7 +756,7 @@ class FakeLdapServer {
             answer_controls = FakeLdapServer::ber(Controls, FakeLdapServer::ber(Sequence,
                 FakeLdapServer::str(LDAP_CONTROL_PAGEDRESULTS) + FakeLdapServer::ber(OctetString,
                     FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Integer, <00>)
-                        + FakeLdapServer::str(a.cookie)))));
+                        + FakeLdapServer::ber(OctetString, binary(a.cookie))))));
         }
         FakeLdapServer::send(s, id, FakeLdapServer::result(SearchDone, a.result), answer_controls);
     }
@@ -604,8 +800,8 @@ class FakeLdapServer {
         return rv;
     }
 
-    #! Returns the cookie in the paged results control, which is the only one that a test sends
-    private static string getCookie(binary controls) {
+    #! Returns the size and the cookie in the paged results control, which is the only one that a test sends
+    private static hash<auto> getPage(binary controls) {
         int pos = 0;
         binary control = FakeLdapServer::next(controls, \pos).value;
         pos = 0;
@@ -616,8 +812,12 @@ class FakeLdapServer {
         pos = 0;
         binary value = FakeLdapServer::next(part.value, \pos).value;
         pos = 0;
-        FakeLdapServer::next(value, \pos);
-        return FakeLdapServer::next(value, \pos).value.toString("utf8");
+        int size = 0;
+        binary digits = FakeLdapServer::next(value, \pos).value;
+        for (int i = 0; i < digits.size(); ++i) {
+            size = (size << 8) + digits[i];
+        }
+        return {"size": size, "cookie": FakeLdapServer::next(value, \pos).value};
     }
 
     private static binary byte(int i) {

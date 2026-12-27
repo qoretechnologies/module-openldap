@@ -180,6 +180,7 @@ string sub method_variable_null(LdapClient ldap, string base) {
         addTestCase("Extended operation test", \testExtendedOp());
         addTestCase("Extended operation negative test", \testExtendedOpNegative());
         addTestCase("Paged results test", \testPagedResults());
+        addTestCase("LdapPagedSearchIterator test", \testPagedSearchIterator());
         addTestCase("SASL bind negative test", \testSaslBindNegative());
         addTestCase("SASL DIGEST-MD5 bind test", \testSaslDigestMd5());
         addTestCase("SASL CRAM-MD5 bind test", \testSaslCramMd5());
@@ -2241,6 +2242,54 @@ string sub method_variable_null(LdapClient ldap, string base) {
             "page-size": 1,
         });
         assertEq(nonPaged.size(), result.size());
+    }
+
+    #! Test LdapPagedSearchIterator
+    testPagedSearchIterator() {
+        skipIfReadOnly();
+        LdapClientHelper helper(getClient());
+        list<string> dns = map sprintf("ou=page%02d,%s", $1, peopledn), xrange(12);
+        code cleanup = sub () {
+            foreach string dn in (dns) {
+                if (helper.entryExists(dn)) {
+                    helper.getClient().del(dn);
+                }
+            }
+        };
+        cleanup();
+        on_exit cleanup();
+        foreach string dn in (dns) {
+            helper.getClient().add(dn, {"objectClass": "organizationalUnit",
+                "ou": sprintf("page%02d", $#)});
+        }
+
+        hash<auto> opts = {"base": peopledn, "filter": "(ou=page*)", "attributes": "ou"};
+        # with a rest, without one, one entry on each page, all on one page, and the default
+        foreach *int size in (5, 4, 1, 12, 100, NOTHING) {
+            assertEq(dns, sort(map $1.dn, helper.pagedSearchIterator(opts + {"page-size": size ?? 500})));
+        }
+        assertEq((), (map $1.dn, helper.pagedSearchIterator(opts + {"filter": "(ou=nopage*)"})));
+
+        # after an early end another search can be made on the connection
+        foreach int size in (5, 1) {
+            foreach LdapEntry entry in (helper.pagedSearchIterator(opts + {"page-size": size})) {
+                break;
+            }
+            assertEq(dns, sort(map $1.dn, helper.pagedSearchIterator(opts + {"page-size": size})));
+        }
+
+        # a cookie that the server did not give
+        assertThrows("LDAP-RESULT-ERROR", sub () {
+            helper.getClient().search(opts + {"page-size": 5, "page-cookie": <0102030405060708>});
+        });
+        # the search is lost when the client is bound again
+        LdapPagedSearchIterator i = helper.pagedSearchIterator(opts + {"page-size": 5});
+        for (int n = 0; n < 5; ++n) {
+            assertTrue(i.next());
+        }
+        helper.getClient().bind({"binddn": binddn, "password": password});
+        assertThrows("LDAP-RESULT-ERROR", \i.next());
+        assertFalse(i.next());
     }
 
     #! Test SASL bind negative cases

@@ -44,7 +44,7 @@
 
 //! the functions of libldap and liblber that the module calls
 #define QORE_OPENLDAP_FUNCS(X) \
-    X(ber_bvecfree) X(ber_bvfree) X(ber_free) X(ber_memfree) \
+    X(ber_bvecfree) X(ber_bvfree) X(ber_dupbv) X(ber_free) X(ber_memfree) \
     X(ldap_add_ext) X(ldap_compare_ext) X(ldap_connect) X(ldap_control_create) X(ldap_control_free) X(ldap_controls_free) \
     X(ldap_create_page_control) X(ldap_delete_ext) X(ldap_err2string) X(ldap_extended_operation) \
     X(ldap_first_attribute) X(ldap_first_entry) X(ldap_get_dn) X(ldap_get_option) X(ldap_get_values_len) \
@@ -74,6 +74,7 @@ DLLLOCAL void qore_openldap_unload();
 // the module's code calls the library's functions through the table
 #define ber_bvecfree (*qore_openldap_api.p_ber_bvecfree)
 #define ber_bvfree (*qore_openldap_api.p_ber_bvfree)
+#define ber_dupbv (*qore_openldap_api.p_ber_dupbv)
 #define ber_free (*qore_openldap_api.p_ber_free)
 #define ber_memfree (*qore_openldap_api.p_ber_memfree)
 #define ber_pvt_opt_on (*qore_openldap_api.ber_pvt_opt_on_addr)

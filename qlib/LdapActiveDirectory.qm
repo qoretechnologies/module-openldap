@@ -94,7 +94,8 @@ public class ActiveDirectoryClient inherits LdapClientHelper {
         @return the complete search result hash
 
         This method automatically adds the paged results control to handle
-        Active Directory's default 1000-entry size limit.
+        Active Directory's default 1000-entry size limit.  All entries are in memory then; use
+        @ref LdapClientHelper::pagedSearchIterator() for results of any size.
 
         @throw LDAP-RESULT-ERROR the server, or one that a followed reference names, refused the search; for
         searches from the root of a domain see the \c no-referrals option in the description of this class
