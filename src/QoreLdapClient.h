@@ -915,8 +915,22 @@ protected:
         return initIntern(xsink, m);
     }
 
+    //! sets the time limit for connecting to an address of the server, and for the TLS handshake
+    DLLLOCAL int setNetworkTimeout(int ms, ExceptionSink* xsink) {
+        TimeoutHelper timeout(ms);
+        if (ldap_set_option(ldp, LDAP_OPT_NETWORK_TIMEOUT, &timeout)) {
+            xsink->raiseException("LDAP-ERROR", "failed to set the LDAP network timeout to %d ms; ldap_set_option(LDAP_OPT_NETWORK_TIMEOUT) failed", ms);
+            return -1;
+        }
+        return 0;
+    }
+
     DLLLOCAL int initIntern(ExceptionSink* xsink, const char* m, int my_timeout_ms = 0) {
         int rc = openIntern(xsink, m, my_timeout_ms);
+        // the timeout of the call does not apply to later connections
+        if (!rc && my_timeout_ms) {
+            rc = setNetworkTimeout(timeout_ms, xsink);
+        }
         // if STARTTLS is required, a context without it is not left behind: the next operation would use it
         if (rc && tls) {
             closeIntern();
@@ -976,6 +990,10 @@ protected:
 
         if (ldap_set_option(ldp, LDAP_OPT_TIMEOUT, &timeout)) {
             xsink->raiseException("LDAP-ERROR", "failed to set default LDAP timeout to %d ms; ldap_set_option(LDAP_OPT_TIMEOUT) failed", timeout_ms);
+            return -1;
+        }
+
+        if (setNetworkTimeout(my_timeout_ms ? my_timeout_ms : timeout_ms, xsink)) {
             return -1;
         }
 

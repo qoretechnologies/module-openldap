@@ -305,6 +305,8 @@ my LdapClient $ldap("ldaps://ldap.example.com:389", ("starttls": True, "timeout"
 
     @note If no \c "timeout" option is given, a default timeout value of 60 seconds is set automatically
 
+    @note When a connection is made, the timeout applies to each step: connecting to an address of the server, the answer to the \c STARTTLS request, and the TLS handshake
+
     @note strings are converted to UTF-8 before sending to the server if necessary
 
     @throw LDAP-ERROR an error occurred creating the ldap session context

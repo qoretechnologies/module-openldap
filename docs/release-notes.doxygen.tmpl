@@ -33,6 +33,14 @@
       @ref OpenLdap::LdapClient::bind() "LdapClient::bind()" also applies to the request, and a client whose connection
       cannot be made secure in this method has no session until it is bound again. The module needs OpenLDAP 2.5.4 or
       later for this
+    - The timeout also applies to connecting to the server and to the TLS handshake; before, a server that did not
+      complete the handshake blocked @ref OpenLdap::LdapClient "LdapClient" without a limit
+    - A search raises an \c LDAP-ERROR exception if the paged results control of the server cannot be read; before, the
+      page was taken for the last one
+    - @ref LdapUrl decodes percent-encoded characters, @ref LdapDn::escape() escapes the character 0, and @ref LdapDn
+      accepts characters outside ASCII
+    - @ref ActiveDirectoryClient::getRangedAttribute() raises an \c LDAP-AD-ERROR exception if the number of values that
+      the server returned does not agree with the range
     - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval, such as
       OpenLDAP; before, it returned an empty list as for a group without members. If a server does not return the next
       range, an \c LDAP-AD-ERROR exception is raised; before, the values up to there were returned

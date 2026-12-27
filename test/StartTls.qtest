@@ -123,6 +123,20 @@ class StartTlsTest inherits QUnit::Test {
         assertLt(15s, now_us() - start);
         assertEq((StartTls, StartTls), server.getRequests());
 
+        # the TLS handshake, after STARTTLS and with ldaps://
+        server.start({"stall": True});
+        assertError("LDAP-ERROR", "ldap_start_tls_s\\(\\).*: Timed out", sub () { getClient({"timeout": 100ms}); },
+            "constructor(), handshake");
+        assertError("LDAP-ERROR", "ldap_start_tls_s\\(\\) in LdapClient::bind\\(\\): Timed out",
+            sub () { ldap.bind({"binddn": "cn=user", "password": "secret"}, 100ms); }, "bind(), handshake");
+        assertEq((StartTls, StartTls), server.getRequests());
+        server.start({"stall": True, "ldaps": True});
+        assertError("LDAP-ERROR", "ldap_connect\\(\\).*: Can't contact LDAP server", sub () {
+            getClient({"timeout": 100ms}, sprintf("ldaps://127.0.0.1:%d", server.getPort()));
+        }, "ldaps://");
+        assertEq((), server.getRequests());
+        assertLt(15s, now_us() - start);
+
         # the client is still usable
         server.start();
         ldap.bind(Login);
@@ -239,6 +253,7 @@ class TlsServer {
     /** @param how
         - \c code: the result code of STARTTLS
         - \c silent: STARTTLS is not answered
+        - \c stall: the server does not take part in the TLS handshake
         - \c close: the connection is closed instead
         - \c ldaps: connections use TLS from the start
     */
@@ -287,6 +302,12 @@ class TlsServer {
         try {
             bool tls = False;
             code secure = sub () {
+                if (h.stall) {
+                    # until the client closes the connection
+                    while (True) {
+                        s.recvBinary(1);
+                    }
+                }
                 s.setCertificate(cert);
                 s.setPrivateKey(key);
                 s.upgradeServerToSSL(20s);

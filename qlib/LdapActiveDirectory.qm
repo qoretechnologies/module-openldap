@@ -76,7 +76,8 @@ ad.getClient().saslBind({"mechanism": "GSSAPI", "ssf-max": 0, "nocanon": True});
 
     @section ldapactivedirectoryv101 LdapActiveDirectory Module Version 1.0.1
     - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval; before,
-      it returned an empty list. It raises an exception if a range is missing; before, it returned the values up to it
+      it returned an empty list. It raises an exception if a range is missing or does not have the number of values that
+      its name says; before, it returned the values that it got
 
     @section ldapactivedirectoryv10 LdapActiveDirectory Module Version 1.0
     - initial release
@@ -144,7 +145,7 @@ public class ActiveDirectoryClient inherits LdapClientHelper {
         do not have it: all values are read with a second search then.
 
         @throw LDAP-RESULT-ERROR the server refused the search, or the entry does not exist
-        @throw LDAP-AD-ERROR the server did not return the next range of the values
+        @throw LDAP-AD-ERROR the server did not return the next range of the values, or not all values of a range
     */
     list<auto> getRangedAttribute(string dn, string attrName, *timeout timeout) {
         list<auto> allValues = ();
