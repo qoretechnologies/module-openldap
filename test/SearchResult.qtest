@@ -299,12 +299,13 @@ class SearchResultTest inherits QUnit::Test {
         # first answer is for LdapClient::constructor()'s RootDSE probe; second is for ldap_passwd()
         server.answer(({"result": Success},
             {"result": {"code": LDAP_NO_SUCH_OBJECT, "text": "No such Entry exists.\n"}}));
+        string qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
         string repo_qlib = get_script_dir() + "/../qlib";
         string mod_env = sprintf("QORE_MODULE_DIR=%y",
             repo_qlib + (ENV.QORE_MODULE_DIR ? ":" + ENV.QORE_MODULE_DIR : ""));
         string script = get_script_dir() + "/../bin/qldappasswd";
-        string cmd = sprintf("%s qore %s -C -H %s -D cn=dummy -w dummy -a old -s new uid=nobody 2>&1",
-            mod_env, script, server.getUri());
+        string cmd = sprintf("%s %s %s -C -H %s -D cn=dummy -w dummy -a old -s new uid=nobody 2>&1",
+            mod_env, qore_bin, script, server.getUri());
         int rc;
         string out = backquote(cmd, \rc);
         assertEq(1, rc, "qldappasswd exits with status 1 on LDAP error");
@@ -315,11 +316,11 @@ class SearchResultTest inherits QUnit::Test {
         foreach string tool in ("qldapsearch", "qldapadd", "qldapmodify", "qldapdelete", "qldappasswd",
                 "qldapcompare", "qldapwhoami") {
             string tool_path = get_script_dir() + "/../bin/" + tool;
-            string help = backquote(sprintf("%s qore %s -C --help 2>&1", mod_env, tool_path), \rc);
+            string help = backquote(sprintf("%s %s %s -C --help 2>&1", mod_env, qore_bin, tool_path), \rc);
             assertEq(0, rc, tool + " --help exits 0");
             assertRegex("Examples:", help, tool + " --help includes Examples");
 
-            string bad = backquote(sprintf("%s qore %s -vC --no-such-option 2>&1", mod_env, tool_path), \rc);
+            string bad = backquote(sprintf("%s %s %s -vC --no-such-option 2>&1", mod_env, qore_bin, tool_path), \rc);
             assertEq(1, rc, tool + " exits 1 on unknown option");
             assertRegex("^ERROR: ", bad, tool + " reports clean uncolored ERROR on unknown option with -vC");
             assertRegex(sprintf("Try '%s --help' for usage and examples\\.\n$", tool), bad,
@@ -331,8 +332,8 @@ class SearchResultTest inherits QUnit::Test {
         # verify value "0" is accepted by qldapcompare and qldapmodify (not rejected as missing)
         foreach string tool in ("qldapcompare", "qldapmodify") {
             string tool_path = get_script_dir() + "/../bin/" + tool;
-            string zero_out = backquote(sprintf("%s qore %s -C -H ldap://127.0.0.1:1 cn=test,dc=example,dc=com "
-                "uidNumber 0 2>&1", mod_env, tool_path), \rc);
+            string zero_out = backquote(sprintf("%s %s %s -C -H ldap://127.0.0.1:1 cn=test,dc=example,dc=com "
+                "uidNumber 0 2>&1", mod_env, qore_bin, tool_path), \rc);
             assertEq(1, rc, tool + " with value '0' fails on unreachable server");
             assertRegex("LDAP-ERROR:", zero_out, tool + " accepts value '0' and reaches LDAP connect");
             assertFalse(zero_out =~ /missing.*value/, tool + " does not treat value '0' as missing");
