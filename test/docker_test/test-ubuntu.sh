@@ -113,6 +113,8 @@ su -c "${QORE_BIN} SearchResult.qtest -v" qore
 # no LDAP server is needed: the module loads with any patch release of its OpenLDAP release series
 su -c "${QORE_BIN} LibraryVersion.qtest -v" qore
 su -c "${QORE_BIN} LibldapIsolation.qtest -v" qore
+# no LDAP server is needed: the "starttls" option (the test has its own small server)
+su -c "${QORE_BIN} StartTls.qtest -v" qore
 su -c "QORE_BIN=${QORE_BIN} sh oracle-load-order.sh" qore
 
 # ... and they still do once the tests have run

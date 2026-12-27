@@ -269,7 +269,8 @@ const DefaultTimeout = 60s;
 qclass LdapClient [arg=QoreLdapClient* ldap; dom=NETWORK; ns=OpenLdap; flags=final];
 
 //! Creates a new LdapClient object and establishes a connection to the server with optional bind parameters
-/** A connection to the server is made with an empty search request even if no bind parameters are given.
+/** A connection to the server is made even if no bind parameters are given: with an empty search request, or, if the
+    \c "starttls" argument is \c True, with the \c STARTTLS request, which is then the first request on the connection.
     To ensure that a secure TLS connection is made to the server regardless of the scheme given in the URI,
     set the \c "starttls" argument to \c True.
 
@@ -286,7 +287,7 @@ my LdapClient $ldap("ldaps://ldap.example.com:389", ("starttls": True, "timeout"
     - \c password: the password to use for the connection
     - \c timeout: the default timeout for ldap operations; note that like all %Qore functions and methods taking timeout values, a relative date/time value can be used to make the units clear (i.e. \c 20s = twenty seconds, etc.); integers are treated as values in milliseconds, relative date/time values have a maximum resolution of 1 millisecond
     - \c no-referrals: (boolean) do not follow referrals (the default is to follow referrals)
-    - \c starttls: (boolean) if set, then a \c STARTTLS command will be executed if a secure connection is not already established; note that setting this option will ensure a secure connection regardless of the scheme in the URI.  If a secure connection has already been established (for example by using a \c "ldaps" scheme in the URI), then this parameter is ignored
+    - \c starttls: (boolean) if set, then a \c STARTTLS command will be executed if a secure connection is not already established; note that setting this option will ensure a secure connection to the servers given in the URI, regardless of the scheme.  If a secure connection has already been established (for example by using a \c "ldaps" scheme in the URI), then this parameter is ignored; if the \c STARTTLS command fails, then an \c LDAP-ERROR exception is raised and the connection is closed: there is no fallback to a connection to these servers without TLS
     - \c "binary-attributes": an optional list of attribute names that should be returned as binary data (type \c binary) in search results; these are in addition to the built-in list of known binary attributes (e.g., \c "jpegPhoto", \c "userCertificate", \c "objectGUID", etc.)
     - \c "all-binary": (boolean) if set, then all attribute values in search results are returned as binary data
 
@@ -331,6 +332,9 @@ LdapClient::copy() {
 
 //! bind to the server with the given authentication parameters
 /** The current session is disconnected before binding again.
+
+    If the client was created with the \c "starttls" option and the new connection cannot be made secure, then the
+    client has no session afterwards: all other methods raise an \c LDAP-NO-CONTEXT exception until this method succeeds.
 
     @par Example:
     @code{.py}
@@ -397,17 +401,21 @@ my hash $h = $ldap.search(("base": "dc=example,dc=cp,", "filter": "(objectClass=
     - \c "scope": an integer giving the search scope; see @ref ldap_scope_constants for allowed values; note that if this key value is not present then @ref LDAP_SCOPE_SUBTREE is used
     - \c "binary-attributes": an optional list of attribute names that should be returned as binary data for this search
     - \c "page-size": an optional integer specifying the page size for paged results (RFC 2696); when set, the search will automatically use paged results to retrieve all entries even if the server imposes a size limit; this is essential for Active Directory where the default limit is 1000 entries
+    - \c "page-cookie": an optional binary value to read only one page of paged results, so that not all entries are in memory at the same time: an empty value for the first page, and then the \c "cookie" value returned with the page before; the return value has another format in this case, see below.  \c "page-size" is required with it.  The other options must be the same for all pages, and the cookie is only valid on the same connection; servers can allow only one paged search at a time on a connection.  See @ref LdapPagedSearchIterator for an iterator that uses this option
     @param timeout an optional timeout; if no timeout is given or a timeout of 0 is given, the default timeout for the LdapClient object is used instead; note that like all %Qore functions and methods taking timeout values, a relative date/time value can be used to make the units clear (i.e. \c 20s = twenty seconds, etc.); integers are treated as values in milliseconds, relative date/time values have a maximum resolution of 1 millisecond
     @param controls an optional list of LDAP server controls to send with the request; each element is a hash with the following keys:
     - \c "oid": (string) the control OID; see @ref ldap_control_constants for common control OIDs
     - \c "value": (optional binary or string) the BER-encoded control value
     - \c "critical": (optional bool) if \c True, the server must honor the control or return an error; default: \c False
 
-    @return a hash of the return value of the search; the hash is empty if the server has no matching entry; the hash is keyed by Distinguished Names; each value is also a hash of attributes and attribute values
+    @return a hash of the return value of the search; the hash is empty if the server has no matching entry; the hash is keyed by Distinguished Names; each value is also a hash of attributes and attribute values.  If the \c "page-cookie" option is given, a hash with the following keys:
+    - \c "entries": the entries of the page in a hash as described above; a page can be empty even if there are more pages
+    - \c "cookie": (binary) the cookie for the next page; empty if there are no more pages
 
     @note strings are converted to UTF-8 before sending to the server if necessary
 
     @throw LDAP-NO-CONTEXT the LDAP session is not connected or the session context is not bound
+    @throw LDAP-SEARCH-ERROR an option has the wrong type, or \c "page-cookie" is given without \c "page-size"
     @throw LDAP-ERROR an error occurred performing the search
     @throw LDAP-RESULT-ERROR the server refused the search or ended it before all entries were returned (ex: no such search base, insufficient access, or the size or time limit was exceeded); no entries are returned in this case; the exception argument is the LDAP result code (see @ref ldap_result_constants); this also happens if the library follows a reference to another server and that server refuses the search: set the \c no-referrals option of the client if the entries of other servers are not needed
 
@@ -478,6 +486,30 @@ hash LdapClient::search(hash search_options, *timeout timeout, *softlist control
     // check for paged results
     QoreValue ps = search_options->getKeyValue("page-size");
     int page_size = (int)ps.getAsBigInt();
+
+    // check for a search for a single page
+    QoreValue pc = search_options->getKeyValue("page-cookie");
+    if (!pc.isNullOrNothing()) {
+        if (pc.getType() != NT_BINARY) {
+            xsink->raiseException("LDAP-SEARCH-ERROR", "the 'page-cookie' key of the search hash contains type '%s' (expecting 'binary')", pc.getTypeName());
+            return 0;
+        }
+        const BinaryNode* cookie = pc.get<const BinaryNode>();
+        if (page_size <= 0) {
+            xsink->raiseException("LDAP-SEARCH-ERROR", "the 'page-cookie' key of the search hash requires a positive 'page-size' value");
+            return 0;
+        }
+        SimpleRefHolder<BinaryNode> next_cookie;
+        ReferenceHolder<QoreHashNode> entries(ldap->searchPaged(xsink, base, scope, filter, *attrl, false, page_size, timeout, ctrl_list, search_binary.get(), cookie, &next_cookie), xsink);
+        if (!entries) {
+            return 0;
+        }
+        ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
+        h->setKeyValue("entries", entries.release(), xsink);
+        h->setKeyValue("cookie", next_cookie.release(), xsink);
+        return h.release();
+    }
+
     if (page_size > 0) {
         return ldap->searchPaged(xsink, base, scope, filter, *attrl, false, page_size, timeout, ctrl_list, search_binary.get());
     }

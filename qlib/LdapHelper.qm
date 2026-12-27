@@ -25,7 +25,7 @@
 %modern
 
 module LdapHelper {
-    version = "1.0.1";
+    version = "1.1";
     desc = "LDAP helper classes for entry management and search iteration";
     author = "David Nichols <david@qore.org>";
     url = "https://qore.org";
@@ -45,12 +45,19 @@ module LdapHelper {
 
     - @ref LdapEntry - Represents a single LDAP entry with attribute access
     - @ref LdapSearchIterator - Iterates over search results
+    - @ref LdapPagedSearchIterator - Iterates over search results while they are read page by page
     - @ref LdapDn - Parses and manipulates Distinguished Names
+    - @ref LdapFilter - Escapes values for search filters
 
     @subpage ldaphelperreleasenotes
 */
 
 /** @page ldaphelperreleasenotes LdapHelper Release Notes
+
+    @section ldaphelperv11 LdapHelper Module Version 1.1
+    - added @ref LdapFilter::escape() to use any value in a search filter
+    - added @ref LdapPagedSearchIterator and @ref LdapClientHelper::pagedSearchIterator() to iterate over any number of
+      entries with only one page of them in memory
 
     @section ldaphelperv101 LdapHelper Module Version 1.0.1
     - @ref LdapClientHelper::entryExists() raises an exception if the server refuses the search; before, it returned
@@ -386,6 +393,47 @@ public class LdapDn {
     }
 }
 
+#! Helper for LDAP search filters (RFC 4515)
+/** The values in a filter that do not come from the program itself must be escaped; otherwise a value such as
+    \c "*" or \c "x)(uid=admin" changes what the filter means:
+    @code{.py}
+hash<auto> found = ldap.search({
+    "base": "ou=people,dc=example,dc=com",
+    "filter": sprintf("(&(objectClass=person)(uid=%s))", LdapFilter::escape(name)),
+});
+    @endcode
+*/
+public class LdapFilter {
+    #! Escapes a value for use in a search filter according to RFC 4515
+    /** The characters \c "*", \c "(", \c ")", and \c "\", the byte 0, and all bytes above 127 are returned as a
+        backslash and two hexadecimal digits.
+
+        @param value the raw value; a string is converted to UTF-8, as LDAP requires; all bytes of a binary value are
+        escaped (ex: \c "\01\0f" for the bytes 0x01 and 0x0f)
+
+        @return the value for a filter, in which it stands for itself only; it has only ASCII characters
+
+        @throw INVALID-ENCODING the string has bytes that are not valid in its encoding; use a binary value for them
+        @throw ENCODING-CONVERSION-ERROR the string cannot be converted to UTF-8
+
+        @note use @ref LdapDn::escape() for a value in a Distinguished Name
+    */
+    static string escape(data value) {
+        bool all = value.typeCode() == NT_BINARY;
+        binary bytes = all ? value : binary(convert_encoding(value, "UTF-8"));
+        string result = "";
+        for (int i = 0; i < bytes.size(); ++i) {
+            int c = bytes[i];
+            if (all || !c || c > 127 || c == ord("*") || c == ord("(") || c == ord(")") || c == ord("\\")) {
+                result += sprintf("\\%02x", c);
+            } else {
+                result += chr(c);
+            }
+        }
+        return result;
+    }
+}
+
 #! Represents a single LDAP entry with convenient attribute access
 public class LdapEntry {
     public {
@@ -569,6 +617,156 @@ public class LdapSearchIterator inherits AbstractIterator {
     }
 }
 
+#! Iterator for LDAP search results that are read page by page (RFC 2696)
+/** Only the entries of the current page are in memory, so any number of entries can be read:
+    @code{.py}
+LdapClient ldap("ldap://localhost:389", {"binddn": "cn=admin,dc=example,dc=com", "password": "admin"});
+LdapPagedSearchIterator i(ldap, {
+    "base": "ou=people,dc=example,dc=com",
+    "filter": "(objectClass=person)",
+    "attributes": ("cn", "mail"),
+    "page-size": 1000,
+});
+foreach LdapEntry entry in (i) {
+    printf("%s: %y\n", entry.dn, entry.getAttributeString("mail"));
+}
+    @endcode
+
+    A page is read when next() needs its first entry.  If the iterator is destroyed before the last page was read, the
+    server is told to end the search; errors in doing so are ignored.
+
+    @note
+    - the pages belong to the connection of the client: it must not be bound again during the iteration, and servers
+      such as OpenLDAP allow only one paged search at a time on a connection; other operations can be made on it
+    - a server without paged results returns all entries at once
+    - objects of this class cannot be copied
+*/
+public class LdapPagedSearchIterator inherits AbstractIterator {
+    public {
+        #! The page size if the search options have none
+        const DefaultPageSize = 500;
+        #! The maximum time that the destructor waits for the server to end the search
+        const EndTimeout = 5s;
+    }
+
+    private {
+        LdapClient client;
+        hash<auto> searchOpts;
+        *timeout searchTimeout;
+        # the current page; the first element of the list is the current entry
+        hash<auto> entries;
+        list<string> dnList = ();
+        bool isValid = False;
+        # the cookie for the next page; empty for the first page, and NOTHING if there are no more pages
+        *binary cookie = binary();
+    }
+
+    #! Creates the iterator; the search is made with the first call of next()
+    /**
+        @param client the client to search with
+        @param searchOpts search options for @ref OpenLdap::LdapClient::search() "LdapClient::search()";
+        \c "page-size" is @ref DefaultPageSize if not set
+        @param timeout optional timeout for each page
+
+        @throw LDAP-SEARCH-ERROR the page size is not positive
+    */
+    constructor(LdapClient client, hash<auto> searchOpts, *timeout timeout) {
+        self.client = client;
+        self.searchOpts = {"page-size": DefaultPageSize} + searchOpts;
+        searchTimeout = timeout;
+        if (int(self.searchOpts."page-size") <= 0) {
+            throw "LDAP-SEARCH-ERROR", sprintf("the page size must be positive; got %y", searchOpts."page-size");
+        }
+    }
+
+    #! Ends the search on the server if not all pages were read
+    destructor() {
+        endSearch();
+    }
+
+    #! Raises an exception: the pages can only be read once
+    /** @throw COPY-ERROR objects of this class cannot be copied
+    */
+    copy(LdapPagedSearchIterator other) {
+        # the search belongs to the other object
+        cookie = NOTHING;
+        throw "COPY-ERROR", "objects of this class cannot be copied";
+    }
+
+    #! Advances to the next entry, and reads the next page if necessary
+    /** @return True if there is an entry
+
+        @throw LDAP-RESULT-ERROR the server refused the search or a later page; the iteration has ended then
+        @throw LDAP-ERROR an error occurred performing the search; the iteration has ended then
+    */
+    bool next() {
+        if (isValid) {
+            remove entries{shift dnList};
+            isValid = False;
+        }
+        # a page can be empty although it is not the last one
+        while (dnList.empty() && exists cookie) {
+            hash<auto> opts = searchOpts + {"page-cookie": cookie};
+            # after an error the search cannot be continued
+            cookie = NOTHING;
+            hash<auto> page = client.search(opts, searchTimeout);
+            if (page.cookie.size()) {
+                cookie = page.cookie;
+            }
+            entries = page.entries;
+            dnList = keys entries;
+        }
+        return isValid = !dnList.empty();
+    }
+
+    #! Gets the current entry as an LdapEntry object
+    /** @throw ITERATOR-ERROR there is no current entry
+    */
+    LdapEntry getValue() {
+        if (!isValid) {
+            throw "ITERATOR-ERROR", "iterator not at a valid position";
+        }
+        return new LdapEntry(dnList[0], entries{dnList[0]});
+    }
+
+    #! Checks if the iterator is at an entry
+    bool valid() {
+        return isValid;
+    }
+
+    #! Resets the iterator; the next call of next() makes a new search
+    reset() {
+        endSearch();
+        entries = {};
+        dnList = ();
+        isValid = False;
+        cookie = binary();
+    }
+
+    # tells the server that no more pages are needed (RFC 2696 section 3: a page size of 0)
+    private endSearch() {
+        *binary last = remove cookie;
+        if (last.size()) {
+            try {
+                # libldap does not make a control with this size: realSearchControlValue ::= SEQUENCE {
+                # size INTEGER, cookie OCTET STRING }
+                binary value = LdapPagedSearchIterator::ber(0x30,
+                    <020100> + LdapPagedSearchIterator::ber(0x04, last));
+                client.search(searchOpts - "page-size", EndTimeout,
+                    (searchOpts.controls ?? ()) + {"oid": LDAP_CONTROL_PAGEDRESULTS, "value": value});
+            } catch () {
+                # the connection can be closed already; the server ends the search with it
+            }
+        }
+    }
+
+    # returns a BER element
+    private static binary ber(int tag, binary value) {
+        int size = value.size();
+        return parse_hex_string(sprintf(size < 0x80 ? "%02x%02x" : "%02x84%08x", tag, size)) + value;
+    }
+}
+
 # returns True if the server has said that an entry does not exist
 bool sub is_no_such_object(hash<ExceptionInfo> ex) {
     return ex.err == "LDAP-RESULT-ERROR" && ex.arg === LDAP_NO_SUCH_OBJECT;
@@ -609,6 +807,22 @@ public class LdapClientHelper {
     LdapSearchIterator searchIterator(hash<auto> searchOpts, *timeout timeout) {
         hash<auto> results = client.search(searchOpts, timeout);
         return new LdapSearchIterator(results);
+    }
+
+    #! Returns an iterator that reads the entries page by page, with only one page in memory
+    /** @par Example:
+        @code{.py}
+foreach LdapEntry entry in (helper.pagedSearchIterator({"base": "dc=example,dc=com", "filter": "(objectClass=*)"})) {
+    printf("%s\n", entry.dn);
+}
+        @endcode
+
+        @param searchOpts search options; \c "page-size" is @ref LdapPagedSearchIterator::DefaultPageSize if not set
+        @param timeout optional timeout for each page
+        @return an iterator over the results; see @ref LdapPagedSearchIterator for the conditions for its use
+    */
+    LdapPagedSearchIterator pagedSearchIterator(hash<auto> searchOpts, *timeout timeout) {
+        return new LdapPagedSearchIterator(client, searchOpts, timeout);
     }
 
     #! Searches and returns LdapEntry objects

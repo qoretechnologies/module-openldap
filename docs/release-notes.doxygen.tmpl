@@ -4,6 +4,28 @@
 
     @tableofcontents
 
+    @section openldap_rel202 openldap Module 2.0.2
+
+    @subsection openldap_rel202_features New Features
+
+    - Added @ref LdapFilter::escape() to @ref ldaphelperintro "LdapHelper" to use any value in a search filter
+    - Added @ref LdapPagedSearchIterator and @ref LdapClientHelper::pagedSearchIterator() to
+      @ref ldaphelperintro "LdapHelper" to iterate over any number of entries with only one page of them in memory; they
+      use the new \c page-cookie option of @ref OpenLdap::LdapClient::search() "LdapClient::search()", which returns one
+      page of a paged search
+
+    @subsection openldap_rel202_fixes Bug Fixes
+
+    - The \c starttls option of @ref OpenLdap::LdapClient "LdapClient" makes the \c STARTTLS request the first one on
+      each connection; before, connections failed now and then with an "Operations error", as an empty search was sent
+      first, which the server could still count as outstanding. The timeout of
+      @ref OpenLdap::LdapClient::bind() "LdapClient::bind()" also applies to the request, and a client whose connection
+      cannot be made secure in this method has no session until it is bound again. The module needs OpenLDAP 2.5.4 or
+      later for this
+    - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval, such as
+      OpenLDAP; before, it returned an empty list as for a group without members. If a server does not return the next
+      range, an \c LDAP-AD-ERROR exception is raised; before, the values up to there were returned
+
     @section openldap_rel201 openldap Module 2.0.1
 
     @subsection openldap_rel201_features New Features

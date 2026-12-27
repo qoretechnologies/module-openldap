@@ -1,7 +1,7 @@
 # Process this file with autoconf to produce a configure script.
 
 # AC_PREREQ(2.59)
-AC_INIT([qore-openldap-module], [2.0.1],
+AC_INIT([qore-openldap-module], [2.0.2],
         [David Nichols <david@qore.org>],
         [qore-openldap-module])
 AM_INIT_AUTOMAKE([no-dist-gzip dist-bzip2 tar-ustar])
@@ -480,12 +480,21 @@ if test "${with_openldap}" = yes; then
 LDAP* ldp; ldap_initialize(&ldp, "ldaps://localhost:389");
        char *uri
 	        ]])], openldap_links=yes, openldap_links=no)
+        # ldap_connect() is not in earlier versions
+        AC_COMPILE_IFELSE([AC_LANG_PROGRAM([[
+#include <ldap.h>
+#if LDAP_VENDOR_VERSION < 20504
+#error too old
+#endif
+	        ]],[[]])], openldap_version=yes, openldap_version=no)
 
         CPPFLAGS="$SAVE_CPPFLAGS"
         LDFLAGS="$SAVE_LDFLAGS"
 
         if test "$openldap_links" = "no"; then
             AC_MSG_ERROR([could not compile a test openldap program])
+        elif test "$openldap_version" = "no"; then
+            AC_MSG_ERROR([OpenLDAP 2.5.4 or later is required; the headers in $with_openldap_includes are from an earlier version])
         else
             AC_SUBST(OPENLDAP_CPPFLAGS)
             AC_SUBST(OPENLDAP_LIBS)

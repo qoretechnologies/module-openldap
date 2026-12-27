@@ -154,6 +154,8 @@ string sub method_variable_null(LdapClient ldap, string base) {
         # LdapHelper module tests
         addTestCase("LdapDn test", \testLdapDn());
         addTestCase("LdapDn corner cases test", \testLdapDnCornerCases());
+        addTestCase("LdapFilter test", \testLdapFilter());
+        addTestCase("LdapFilter search test", \testLdapFilterSearch());
         addTestCase("LdapEntry test", \testLdapEntry());
         addTestCase("LdapEntry corner cases test", \testLdapEntryCornerCases());
         addTestCase("LdapSearchIterator test", \testLdapSearchIterator());
@@ -178,6 +180,7 @@ string sub method_variable_null(LdapClient ldap, string base) {
         addTestCase("Extended operation test", \testExtendedOp());
         addTestCase("Extended operation negative test", \testExtendedOpNegative());
         addTestCase("Paged results test", \testPagedResults());
+        addTestCase("LdapPagedSearchIterator test", \testPagedSearchIterator());
         addTestCase("SASL bind negative test", \testSaslBindNegative());
         addTestCase("SASL DIGEST-MD5 bind test", \testSaslDigestMd5());
         addTestCase("SASL CRAM-MD5 bind test", \testSaslCramMd5());
@@ -191,6 +194,7 @@ string sub method_variable_null(LdapClient ldap, string base) {
         addTestCase("LdifWriter test", \testLdifWriter());
         addTestCase("LdapConnectionPool reconnect test", \testConnectionPoolReconnect());
         addTestCase("ActiveDirectoryClient GUID/SID decoding test", \testAdDecoding());
+        addTestCase("ActiveDirectoryClient ranged attribute test", \testAdRangedAttribute());
         addTestCase("LdapClientHelper whoAmI test", \testWhoAmI());
         addTestCase("Extended op OID constants test", \testExtOpConstants());
         addTestCase("Controls on all operations test", \testControlsAllOps());
@@ -1297,6 +1301,66 @@ string sub method_variable_null(LdapClient ldap, string base) {
         }
     }
 
+    #! Test LdapFilter::escape()
+    testLdapFilter() {
+        # RFC 4515 section 4 has the values with parentheses, "*", "\", NUL, and UTF-8
+        foreach list<auto> row in (
+            ("", ""),
+            ("plain value-1", "plain value-1"),
+            ("*", "\\2a"),
+            ("(", "\\28"),
+            (")", "\\29"),
+            ("\\", "\\5c"),
+            ("\\2a", "\\5c2a"),
+            ("Parens R Us (for all your parenthetical needs)",
+                "Parens R Us \\28for all your parenthetical needs\\29"),
+            ("C:\\MyFile", "C:\\5cMyFile"),
+            ("x)(uid=*", "x\\29\\28uid=\\2a"),
+            (binary("a\0b").toString("UTF-8"), "a\\00b"),
+            ("Lučić", "Lu\\c4\\8di\\c4\\87"),
+            # a string is converted to UTF-8 first
+            (convert_encoding("é", "ISO-8859-1"), "\\c3\\a9"),
+            (convert_encoding("a*", "UTF-16LE"), "a\\2a"),
+            # characters that only a DN needs to be escaped, and the ones around the limit
+            ("a, b=#c;+<>\"", "a, b=#c;+<>\""),
+            ("\x01~\x7f", "\x01~\x7f"),
+            (binary(), ""),
+            (<00000004>, "\\00\\00\\00\\04"),
+            (<412a80ff>, "\\41\\2a\\80\\ff"),
+        ) {
+            assertEq(row[1], LdapFilter::escape(row[0]), sprintf("%y", row[0]));
+        }
+        # bytes that are not UTF-8 are not a string
+        assertThrows("INVALID-ENCODING", \LdapFilter::escape(), <41ff80>.toString("UTF-8"));
+        foreach auto value in (NOTHING, 1, ("a",)) {
+            assertThrows("RUNTIME-OVERLOAD-ERROR", sub () { call_static_method("LdapFilter", "escape", value); });
+        }
+    }
+
+    #! An escaped value in a filter finds the entry with this value only
+    testLdapFilterSearch() {
+        skipIfReadOnly();
+        createTestEntry();
+        on_exit cleanupTestEntry();
+        LdapClient ldap = getClient();
+        code get = list<auto> sub (string filter) {
+            return keys ldap.search({"base": peopledn, "filter": filter});
+        };
+
+        foreach string value in ("x)(uid=*", "a*b", "back\\slash \\2a", "(all)", "Lučić") {
+            ldap.modify(testEntryDn, {"mod": "replace", "attr": "description", "value": value});
+            assertEq((testEntryDn,), get(sprintf("(description=%s)", LdapFilter::escape(value))), value);
+        }
+        # without the escape these find entries
+        foreach string value in ("*", "qore*", "x)(cn=*") {
+            string escaped = LdapFilter::escape(value);
+            assertEq((), get(sprintf("(|(uid=%s)(cn=%s))", escaped, escaped)), value);
+        }
+        assertTrue(inlist(testEntryDn, get(sprintf("(|(uid=%s))", "x)(cn=*"))));
+        # the value as binary
+        assertEq((testEntryDn,), get(sprintf("(uid=%s)", LdapFilter::escape(binary("qoretest")))));
+    }
+
     #! Test LdapEntry class
     testLdapEntry() {
         # create test entry data
@@ -2180,6 +2244,54 @@ string sub method_variable_null(LdapClient ldap, string base) {
         assertEq(nonPaged.size(), result.size());
     }
 
+    #! Test LdapPagedSearchIterator
+    testPagedSearchIterator() {
+        skipIfReadOnly();
+        LdapClientHelper helper(getClient());
+        list<string> dns = map sprintf("ou=page%02d,%s", $1, peopledn), xrange(12);
+        code cleanup = sub () {
+            foreach string dn in (dns) {
+                if (helper.entryExists(dn)) {
+                    helper.getClient().del(dn);
+                }
+            }
+        };
+        cleanup();
+        on_exit cleanup();
+        foreach string dn in (dns) {
+            helper.getClient().add(dn, {"objectClass": "organizationalUnit",
+                "ou": sprintf("page%02d", $#)});
+        }
+
+        hash<auto> opts = {"base": peopledn, "filter": "(ou=page*)", "attributes": "ou"};
+        # with a rest, without one, one entry on each page, all on one page, and the default
+        foreach *int size in (5, 4, 1, 12, 100, NOTHING) {
+            assertEq(dns, sort(map $1.dn, helper.pagedSearchIterator(opts + {"page-size": size ?? 500})));
+        }
+        assertEq((), (map $1.dn, helper.pagedSearchIterator(opts + {"filter": "(ou=nopage*)"})));
+
+        # after an early end another search can be made on the connection
+        foreach int size in (5, 1) {
+            foreach LdapEntry entry in (helper.pagedSearchIterator(opts + {"page-size": size})) {
+                break;
+            }
+            assertEq(dns, sort(map $1.dn, helper.pagedSearchIterator(opts + {"page-size": size})));
+        }
+
+        # a cookie that the server did not give
+        assertThrows("LDAP-RESULT-ERROR", sub () {
+            helper.getClient().search(opts + {"page-size": 5, "page-cookie": <0102030405060708>});
+        });
+        # the search is lost when the client is bound again
+        LdapPagedSearchIterator i = helper.pagedSearchIterator(opts + {"page-size": 5});
+        for (int n = 0; n < 5; ++n) {
+            assertTrue(i.next());
+        }
+        helper.getClient().bind({"binddn": binddn, "password": password});
+        assertThrows("LDAP-RESULT-ERROR", \i.next());
+        assertFalse(i.next());
+    }
+
     #! Test SASL bind negative cases
     testSaslBindNegative() {
         LdapClient ldap(uri);
@@ -2701,6 +2813,20 @@ string sub method_variable_null(LdapClient ldap, string base) {
         binary localSys = <01010000000000051200000000000000>;
         string localSysStr = ActiveDirectoryClient::decodeObjectSid(localSys);
         assertEq("S-1-5-18", localSysStr);
+    }
+
+    #! Test ActiveDirectoryClient::getRangedAttribute() with a server that does not have range retrieval
+    testAdRangedAttribute() {
+        skipIfReadOnly();
+        createTestEntry();
+        on_exit cleanupTestEntry();
+        ActiveDirectoryClient ad(getClient());
+        list<string> classes = ("inetOrgPerson", "posixAccount", "shadowAccount");
+        assertEq(classes, sort(ad.getRangedAttribute(testEntryDn, "objectClass")));
+        assertEq(classes, sort(ad.getRangedAttribute(testEntryDn, "OBJECTCLASS")));
+        assertEq(("Test",), ad.getRangedAttribute(testEntryDn, "surname"));
+        assertEq((), ad.getRangedAttribute(testEntryDn, "telephoneNumber"));
+        assertThrows("LDAP-RESULT-ERROR", \ad.getRangedAttribute(), ("uid=nobody," + peopledn, "objectClass"));
     }
 
     #! Test whoAmI convenience method

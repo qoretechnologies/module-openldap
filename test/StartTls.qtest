@@ -1,0 +1,359 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%requires qore >= 3.0
+%requires QUnit
+
+%exec-class StartTlsTest
+
+#! With the "starttls" option, STARTTLS is the first request on every connection, and no request is made without TLS
+/** LdapClient sent an empty search before it, which a server can still count as outstanding when it gets the STARTTLS
+    request, and which it refuses the request for then.  TlsServer always does; no LDAP server is needed.
+
+    The openldap module is loaded at run time, as libldap reads the name of the file with the CA certificates from the
+    environment when it is loaded.
+*/
+class StartTlsTest inherits QUnit::Test {
+    private {
+        TlsServer server();
+
+        const Login = {"binddn": "cn=user", "password": "secret", "starttls": True, "timeout": 20s};
+        const StartTls = {"op": TlsServer::ExtendedRequest, "tls": False};
+        const Bind = {"op": TlsServer::BindRequest, "tls": True};
+        const Search = {"op": TlsServer::SearchRequest, "tls": True};
+        const PlainSearch = {"op": TlsServer::SearchRequest, "tls": False};
+        const AnySearch = {"base": "dc=test", "filter": "(objectClass=*)"};
+    }
+
+    constructor() : Test("LDAP STARTTLS test", "1.0", \ARGV) {
+        setenv("LDAPTLS_CACERT", TlsServer::PemFile);
+        load_module("openldap");
+
+        addTestCase("STARTTLS is the first request", \firstTest());
+        addTestCase("copy() and bind()", \againTest());
+        addTestCase("a refused STARTTLS", \refusedTest());
+        addTestCase("a certificate for another host", \certificateTest());
+        addTestCase("a server that does not answer", \timeoutTest());
+        addTestCase("a server that closes the connection", \closedTest());
+        addTestCase("a failed bind() leaves no connection without TLS", \failedBindTest());
+        addTestCase("ldaps:// with the option", \ldapsTest());
+        addTestCase("without the option", \plainTest());
+        set_return_value(main());
+    }
+
+    globalTearDown() {
+        server.stop();
+    }
+
+    private object getClient(*hash<auto> opts, *string uri) {
+        return create_object("LdapClient", uri ?? server.getUri(), Login + opts);
+    }
+
+    #! Makes the call, and checks the exception
+    private assertError(string err, string desc, code call, string what) {
+        try {
+            call();
+            fail(what + ": there was no exception");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(err, ex.err, what);
+            assertRegex(desc, ex.desc, what);
+        }
+    }
+
+    firstTest() {
+        server.start();
+        object ldap = getClient();
+        assertTrue(ldap.isSecure());
+        assertEq({}, ldap.search(AnySearch));
+        assertEq((StartTls, Bind, Search), server.getRequests());
+
+        # without a login; TLS is up before any other request
+        server.start();
+        ldap = create_object("LdapClient", server.getUri(), {"starttls": True});
+        assertTrue(ldap.isSecure());
+        assertEq((StartTls,), server.getRequests());
+    }
+
+    againTest() {
+        server.start();
+        object ldap = getClient();
+        server.start();
+        object ldap2 = ldap.copy();
+        assertTrue(ldap2.isSecure());
+        assertEq((StartTls, Bind), server.getRequests(), "copy()");
+
+        foreach *timeout t in (NOTHING, 10s) {
+            server.start();
+            ldap.bind({"binddn": "cn=other", "password": "secret"}, t);
+            assertTrue(ldap.isSecure());
+            assertEq((StartTls, Bind), server.getRequests(), "bind()");
+        }
+    }
+
+    refusedTest() {
+        # operations error, protocol error (the server has no STARTTLS), unavailable
+        foreach int code in (1, 2, 52) {
+            server.start({"code": code});
+            assertError("LDAP-ERROR", sprintf("returned error code %d when calling ldap_start_tls_s\\(\\)", code),
+                sub () { getClient(); }, "refused");
+            assertEq((StartTls,), server.getRequests(), "no bind is sent");
+        }
+    }
+
+    certificateTest() {
+        # the certificate has only the address
+        server.start();
+        assertError("LDAP-ERROR", "ldap_start_tls_s\\(\\).*: Connect error",
+            sub () { getClient(NOTHING, sprintf("ldap://localhost:%d", server.getPort())); }, "other host");
+        assertEq((StartTls,), server.getRequests());
+    }
+
+    timeoutTest() {
+        server.start();
+        object ldap = getClient();
+        server.start({"silent": True});
+        # the timeout of the client, and the one of the call: the client has 20 seconds
+        date start = now_us();
+        assertError("LDAP-ERROR", "ldap_start_tls_s\\(\\).*: Timed out", sub () { getClient({"timeout": 100ms}); },
+            "constructor()");
+        assertError("LDAP-ERROR", "ldap_start_tls_s\\(\\) in LdapClient::bind\\(\\): Timed out",
+            sub () { ldap.bind({"binddn": "cn=user", "password": "secret"}, 100ms); }, "bind()");
+        assertLt(15s, now_us() - start);
+        assertEq((StartTls, StartTls), server.getRequests());
+
+        # the client is still usable
+        server.start();
+        ldap.bind(Login);
+        assertEq({}, ldap.search(AnySearch));
+    }
+
+    closedTest() {
+        server.start({"close": True});
+        assertError("LDAP-ERROR", "ldap_start_tls_s\\(\\).*: Can't contact LDAP server", sub () { getClient(); },
+            "closed");
+        assertEq((StartTls,), server.getRequests());
+
+        assertError("LDAP-ERROR", "ldap_connect\\(\\).*: Can't contact LDAP server",
+            sub () { getClient(NOTHING, "ldap://127.0.0.1:1"); }, "nobody listens");
+    }
+
+    failedBindTest() {
+        server.start();
+        object ldap = getClient();
+        server.start({"code": 52});
+        assertError("LDAP-ERROR", "ldap_start_tls_s", sub () { ldap.bind(Login); }, "bind()");
+
+        list<code> calls = (
+            sub () { ldap.search(AnySearch); },
+            sub () { ldap.passwd("cn=user", "secret", "new"); },
+            sub () { ldap.saslBind({"mechanism": "PLAIN", "authcid": "user", "password": "secret"}); },
+            sub () { ldap.isSecure(); },
+            sub () { ldap.copy(); },
+        );
+        foreach code call in (calls) {
+            assertError("LDAP-NO-CONTEXT", "unbound", call, "no session");
+        }
+        assertEq((StartTls,), server.getRequests(), "nothing was sent after the refused STARTTLS");
+
+        # it can be tried again
+        assertError("LDAP-ERROR", "ldap_start_tls_s", sub () { ldap.bind(Login); }, "bind()");
+        server.start();
+        ldap.bind(Login);
+        assertEq({}, ldap.search(AnySearch));
+        assertEq((StartTls, Bind, Search), server.getRequests());
+    }
+
+    ldapsTest() {
+        server.start({"ldaps": True});
+        string uri = sprintf("ldaps://127.0.0.1:%d", server.getPort());
+        # also as one of several URIs, where nobody listens at the first one
+        foreach string u in (uri, "ldap://127.0.0.1:1 " + uri) {
+            object ldap = getClient(NOTHING, u);
+            assertTrue(ldap.isSecure());
+            assertEq((Bind,), server.getRequests(), "no STARTTLS is sent");
+            server.start({"ldaps": True});
+        }
+        # a certificate for another host
+        assertError("LDAP-ERROR", "ldap_connect\\(\\).*: Can't contact LDAP server",
+            sub () { getClient(NOTHING, sprintf("ldaps://localhost:%d", server.getPort())); }, "other host");
+        assertEq((), server.getRequests());
+    }
+
+    plainTest() {
+        server.start();
+        object ldap = create_object("LdapClient", server.getUri());
+        assertFalse(ldap.isSecure());
+        assertEq((PlainSearch,), server.getRequests(), "the connection is tried with a search");
+    }
+}
+
+#! An LDAP server that answers all requests with success, and records them
+/** It refuses STARTTLS after any other request on the connection, as a server does that has not ended that request */
+class TlsServer {
+    public {
+        const PemFile = get_script_dir() + "/fixtures/starttls.pem";
+
+        # tags of BER (X.690) and of LDAP (RFC 4511)
+        const BindRequest = 0x60;
+        const UnbindRequest = 0x42;
+        const SearchRequest = 0x63;
+        const ExtendedRequest = 0x77;
+    }
+
+    private {
+        # the tags of the responses by request
+        const Responses = {BindRequest.toString(): 0x61, SearchRequest.toString(): 0x65,
+            ExtendedRequest.toString(): 0x78};
+
+        Socket listener();
+        int port;
+        SSLCertificate cert(File::readTextFile(PemFile));
+        SSLPrivateKey key(File::readTextFile(PemFile));
+        Counter threads();
+        Mutex m();
+        bool stopped = False;
+        hash<auto> how = {};
+        list<hash<auto>> requests = ();
+    }
+
+    constructor() {
+        listener.bindINET("127.0.0.1", 0);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        threads.inc();
+        on_error threads.dec();
+        background run();
+    }
+
+    int getPort() {
+        return port;
+    }
+
+    string getUri() {
+        return sprintf("ldap://127.0.0.1:%d", port);
+    }
+
+    #! Forgets the requests, and says how the next ones are answered
+    /** @param how
+        - \c code: the result code of STARTTLS
+        - \c silent: STARTTLS is not answered
+        - \c close: the connection is closed instead
+        - \c ldaps: connections use TLS from the start
+    */
+    start(*hash<auto> how) {
+        AutoLock al(m);
+        self.how = how ?? {};
+        requests = ();
+    }
+
+    #! Returns the requests since the last call of start(): the operation, and if it came over TLS
+    list<hash<auto>> getRequests() {
+        AutoLock al(m);
+        return requests;
+    }
+
+    #! Stops listening; a connection ends when its client closes it
+    stop() {
+        {
+            AutoLock al(m);
+            stopped = True;
+        }
+        # accept() returns
+        Socket s();
+        s.connectINET("127.0.0.1", port);
+        threads.waitForZero();
+        listener.close();
+    }
+
+    private run() {
+        on_exit threads.dec();
+        while (True) {
+            Socket s = listener.accept();
+            hash<auto> h;
+            {
+                AutoLock al(m);
+                if (stopped) {
+                    return;
+                }
+                h = how;
+            }
+            background serve(s, h);
+        }
+    }
+
+    private serve(Socket s, hash<auto> h) {
+        try {
+            bool tls = False;
+            code secure = sub () {
+                s.setCertificate(cert);
+                s.setPrivateKey(key);
+                s.upgradeServerToSSL(20s);
+                tls = True;
+            };
+            if (h.ldaps) {
+                secure();
+            }
+            bool first = True;
+            while (True) {
+                # messageID: INTEGER, then the operation
+                binary request = TlsServer::read(s);
+                binary id = request.substr(0, 2 + request[1]);
+                int op = request[id.size()];
+                if (op == UnbindRequest) {
+                    return;
+                }
+                {
+                    AutoLock al(m);
+                    requests += {"op": op, "tls": tls};
+                }
+                int result = 0;
+                if (op == ExtendedRequest && !tls) {
+                    if (h.silent) {
+                        continue;
+                    }
+                    if (h.close) {
+                        return;
+                    }
+                    result = first ? h.code ?? 0 : 1;
+                }
+                *int tag = Responses{op};
+                if (!tag) {
+                    return;
+                }
+                # resultCode, matchedDN and diagnosticMessage
+                binary response = <0a01> + TlsServer::byte(result) + <04000400>;
+                response = id + TlsServer::byte(tag) + TlsServer::byte(response.size()) + response;
+                s.send(<30> + TlsServer::byte(response.size()) + response);
+                if (op == ExtendedRequest && !tls && !result) {
+                    secure();
+                }
+                first = False;
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            # the client has closed the connection or refused the certificate
+            if (ex.err !~ /^(SOCKET|SSL)-/) {
+                rethrow;
+            }
+        }
+    }
+
+    private static binary byte(int i) {
+        return parse_hex_string(sprintf("%02x", i));
+    }
+
+    #! Reads one message, and returns what is in it
+    private static binary read(Socket s) {
+        s.recvBinary(1);
+        int size = s.recvu1();
+        if (size & 0x80) {
+            int bytes = size & 0x7f;
+            size = 0;
+            while (bytes--) {
+                size = (size << 8) + s.recvu1();
+            }
+        }
+        return s.recvBinary(size);
+    }
+}
