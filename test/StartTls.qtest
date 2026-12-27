@@ -42,6 +42,7 @@ class StartTlsTest inherits QUnit::Test {
         addTestCase("a refused STARTTLS", \refusedTest());
         addTestCase("a certificate for another host", \certificateTest());
         addTestCase("a server that does not answer", \timeoutTest());
+        addTestCase("a request that is not answered", \abandonTest());
         addTestCase("a server that closes the connection", \closedTest());
         addTestCase("a failed bind() leaves no connection without TLS", \failedBindTest());
         addTestCase("ldaps:// with the option", \ldapsTest());
@@ -155,6 +156,60 @@ class StartTlsTest inherits QUnit::Test {
         server.start();
         ldap.bind(Login);
         assertEq({}, ldap.search(AnySearch));
+    }
+
+    #! The server is told that nobody waits for the answer any more
+    abandonTest() {
+        server.start();
+        object ldap = getClient();
+        hash<string, code> calls = {
+            "search": sub () { ldap.search(AnySearch, 100ms); },
+            "paged search": sub () { ldap.search(AnySearch + {"page-size": 10}, 100ms); },
+            "add": sub () { ldap.add("cn=x,dc=test", {"cn": "x"}, 100ms); },
+            "modify": sub () { ldap.modify("cn=x,dc=test", {"mod": "replace", "attr": "sn", "value": "y"}, 100ms); },
+            "del": sub () { ldap.del("cn=x,dc=test", 100ms); },
+            "compare": sub () { ldap.compare("cn=x,dc=test", "cn", "x", 100ms); },
+            "rename": sub () { ldap.rename("cn=x,dc=test", "cn=y", "dc=test", True, 100ms); },
+            "passwd": sub () { ldap.passwd("cn=x,dc=test", "old", "new", 100ms); },
+            "extendedOp": sub () { ldap.extendedOp("1.3.6.1.4.1.4203.1.11.3", NOTHING, 100ms); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            server.start({"unanswered": 1});
+            assertError("LDAP-ERROR", ": Timed out", i.value, i.key);
+            # the server has read all requests when it answers this one
+            assertEq({}, ldap.search(AnySearch));
+            list<hash<auto>> requests = server.getRequests();
+            assertEq(3, requests.size(), i.key);
+            assertEq({"op": TlsServer::AbandonRequest, "tls": True, "last": True}, requests[1], i.key);
+            assertEq(Search, requests[2], i.key);
+        }
+
+        # not for an answer in time
+        server.start();
+        ldap.search(AnySearch, 20s);
+        assertEq((Search,), server.getRequests());
+
+        # a login cannot be abandoned (RFC 4511 4.11)
+        # the time also counts for the connection: if it ends before the login is sent, a new server gets more time
+        list<hash<auto>> requests = ();
+        for (int ms = 100; !requests && ms < 60000; ms *= 2) {
+            TlsServer login_server();
+            on_exit login_server.stop();
+            ldap = create_object("LdapClient", login_server.getUri());
+            login_server.start({"unanswered_bind": True});
+            string desc = "no error";
+            try {
+                ldap.bind(Login - "starttls" - "timeout", ms);
+            } catch (hash<ExceptionInfo> ex) {
+                desc = ex.desc;
+            }
+            if (desc =~ /ldap_sasl_bind\(\).*: Timed out/) {
+                # the server has read the login when it answers this one
+                ldap.search(AnySearch);
+                requests = login_server.getRequests();
+            }
+        }
+        assertEq((PlainSearch, Bind + {"tls": False}, PlainSearch), requests);
     }
 
     closedTest() {
@@ -455,6 +510,7 @@ class TlsServer {
         const UnbindRequest = 0x42;
         const SearchRequest = 0x63;
         const ModifyRequest = 0x66;
+        const AbandonRequest = 0x50;
         const ExtendedRequest = 0x77;
     }
 
@@ -499,6 +555,8 @@ class TlsServer {
         - \c code: the result code of STARTTLS
         - \c silent: STARTTLS is not answered
         - \c stall: the server does not take part in the TLS handshake
+        - \c unanswered: this number of requests is not answered
+        - \c unanswered_bind: logins are not answered
         - \c close: the connection is closed instead
         - \c ldaps: connections use TLS from the start
         - \c references: the URLs that searches are answered with, after an entry, as one reference each, and changes
@@ -580,6 +638,7 @@ class TlsServer {
                 secure();
             }
             bool first = True;
+            binary last;
             while (True) {
                 # messageID: INTEGER, then the operation
                 binary request = TlsServer::read(s);
@@ -589,9 +648,21 @@ class TlsServer {
                     return;
                 }
                 list<string> references;
+                bool unanswered = False;
                 {
                     AutoLock al(m);
-                    requests += {"op": op, "tls": tls};
+                    hash<auto> entry = {"op": op, "tls": tls};
+                    if (op == AbandonRequest) {
+                        # if it names the last request
+                        entry.last = request.substr(id.size() + 2) == last.substr(2);
+                    } else if (how.unanswered) {
+                        --how.unanswered;
+                        unanswered = True;
+                    }
+                    if (op == BindRequest && how.unanswered_bind) {
+                        unanswered = True;
+                    }
+                    requests += entry;
                     # start() changes these for open connections as well
                     references = how.references ?? ();
                     if (op == BindRequest) {
@@ -602,6 +673,10 @@ class TlsServer {
                         binary base = request.substr(id.size() + 2);
                         bases += base[1] ? base.substr(2, base[1]).toString("utf8") : "";
                     }
+                }
+                last = id;
+                if (unanswered || op == AbandonRequest) {
+                    continue;
                 }
                 int result = 0;
                 if (op == ExtendedRequest && !tls) {
