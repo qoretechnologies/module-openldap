@@ -56,6 +56,7 @@ pool.release(ldap);
     - \c LdapEntry — object-oriented wrapper for LDAP entries
     - \c LdapSearchIterator — iterator for efficient result processing
     - \c LdapDn — RFC 4514-compliant Distinguished Name parser with escaping support
+    - \c LdapFilter — escaping of values in RFC 4515 search filters
     - \c LdapClientHelper — extended client with convenience methods (including \c whoAmI())
     - \c LdapUrl — RFC 4516 LDAP URL parser
     - \c LdapSchema — LDAP schema introspection (objectClasses, attributeTypes)
@@ -94,6 +95,12 @@ while (iter.next()) {
     LdapEntry e = iter.getValue();
     printf("Found: %s\n", e.dn);
 }
+
+# Search with a value from the outside: without the escape, "*" would find all users
+hash<auto> found = helper.getClient().search({
+    "base": "ou=people,dc=example,dc=com",
+    "filter": sprintf("(uid=%s)", LdapFilter::escape(user_input)),
+});
     @endcode
 
     @section openldaphelpermodulesasync Asynchronous Operations

@@ -25,7 +25,7 @@
 %modern
 
 module LdapHelper {
-    version = "1.0.1";
+    version = "1.1";
     desc = "LDAP helper classes for entry management and search iteration";
     author = "David Nichols <david@qore.org>";
     url = "https://qore.org";
@@ -46,11 +46,15 @@ module LdapHelper {
     - @ref LdapEntry - Represents a single LDAP entry with attribute access
     - @ref LdapSearchIterator - Iterates over search results
     - @ref LdapDn - Parses and manipulates Distinguished Names
+    - @ref LdapFilter - Escapes values for search filters
 
     @subpage ldaphelperreleasenotes
 */
 
 /** @page ldaphelperreleasenotes LdapHelper Release Notes
+
+    @section ldaphelperv11 LdapHelper Module Version 1.1
+    - added @ref LdapFilter::escape() to use any value in a search filter
 
     @section ldaphelperv101 LdapHelper Module Version 1.0.1
     - @ref LdapClientHelper::entryExists() raises an exception if the server refuses the search; before, it returned
@@ -383,6 +387,47 @@ public class LdapDn {
             }
         }
         return -1;
+    }
+}
+
+#! Helper for LDAP search filters (RFC 4515)
+/** The values in a filter that do not come from the program itself must be escaped; otherwise a value such as
+    \c "*" or \c "x)(uid=admin" changes what the filter means:
+    @code{.py}
+hash<auto> found = ldap.search({
+    "base": "ou=people,dc=example,dc=com",
+    "filter": sprintf("(&(objectClass=person)(uid=%s))", LdapFilter::escape(name)),
+});
+    @endcode
+*/
+public class LdapFilter {
+    #! Escapes a value for use in a search filter according to RFC 4515
+    /** The characters \c "*", \c "(", \c ")", and \c "\", the byte 0, and all bytes above 127 are returned as a
+        backslash and two hexadecimal digits.
+
+        @param value the raw value; a string is converted to UTF-8, as LDAP requires; all bytes of a binary value are
+        escaped (ex: \c "\01\0f" for the bytes 0x01 and 0x0f)
+
+        @return the value for a filter, in which it stands for itself only; it has only ASCII characters
+
+        @throw INVALID-ENCODING the string has bytes that are not valid in its encoding; use a binary value for them
+        @throw ENCODING-CONVERSION-ERROR the string cannot be converted to UTF-8
+
+        @note use @ref LdapDn::escape() for a value in a Distinguished Name
+    */
+    static string escape(data value) {
+        bool all = value.typeCode() == NT_BINARY;
+        binary bytes = all ? value : binary(convert_encoding(value, "UTF-8"));
+        string result = "";
+        for (int i = 0; i < bytes.size(); ++i) {
+            int c = bytes[i];
+            if (all || !c || c > 127 || c == ord("*") || c == ord("(") || c == ord(")") || c == ord("\\")) {
+                result += sprintf("\\%02x", c);
+            } else {
+                result += chr(c);
+            }
+        }
+        return result;
     }
 }
 

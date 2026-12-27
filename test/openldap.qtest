@@ -154,6 +154,8 @@ string sub method_variable_null(LdapClient ldap, string base) {
         # LdapHelper module tests
         addTestCase("LdapDn test", \testLdapDn());
         addTestCase("LdapDn corner cases test", \testLdapDnCornerCases());
+        addTestCase("LdapFilter test", \testLdapFilter());
+        addTestCase("LdapFilter search test", \testLdapFilterSearch());
         addTestCase("LdapEntry test", \testLdapEntry());
         addTestCase("LdapEntry corner cases test", \testLdapEntryCornerCases());
         addTestCase("LdapSearchIterator test", \testLdapSearchIterator());
@@ -1295,6 +1297,66 @@ string sub method_variable_null(LdapClient ldap, string base) {
             assertTrue(dn.isChildOf("ou=people,dc=example,dc=com"));
             assertFalse(dn.isChildOf("ou=groups,dc=example,dc=com"));
         }
+    }
+
+    #! Test LdapFilter::escape()
+    testLdapFilter() {
+        # RFC 4515 section 4 has the values with parentheses, "*", "\", NUL, and UTF-8
+        foreach list<auto> row in (
+            ("", ""),
+            ("plain value-1", "plain value-1"),
+            ("*", "\\2a"),
+            ("(", "\\28"),
+            (")", "\\29"),
+            ("\\", "\\5c"),
+            ("\\2a", "\\5c2a"),
+            ("Parens R Us (for all your parenthetical needs)",
+                "Parens R Us \\28for all your parenthetical needs\\29"),
+            ("C:\\MyFile", "C:\\5cMyFile"),
+            ("x)(uid=*", "x\\29\\28uid=\\2a"),
+            (binary("a\0b").toString("UTF-8"), "a\\00b"),
+            ("Lučić", "Lu\\c4\\8di\\c4\\87"),
+            # a string is converted to UTF-8 first
+            (convert_encoding("é", "ISO-8859-1"), "\\c3\\a9"),
+            (convert_encoding("a*", "UTF-16LE"), "a\\2a"),
+            # characters that only a DN needs to be escaped, and the ones around the limit
+            ("a, b=#c;+<>\"", "a, b=#c;+<>\""),
+            ("\x01~\x7f", "\x01~\x7f"),
+            (binary(), ""),
+            (<00000004>, "\\00\\00\\00\\04"),
+            (<412a80ff>, "\\41\\2a\\80\\ff"),
+        ) {
+            assertEq(row[1], LdapFilter::escape(row[0]), sprintf("%y", row[0]));
+        }
+        # bytes that are not UTF-8 are not a string
+        assertThrows("INVALID-ENCODING", \LdapFilter::escape(), <41ff80>.toString("UTF-8"));
+        foreach auto value in (NOTHING, 1, ("a",)) {
+            assertThrows("RUNTIME-OVERLOAD-ERROR", sub () { call_static_method("LdapFilter", "escape", value); });
+        }
+    }
+
+    #! An escaped value in a filter finds the entry with this value only
+    testLdapFilterSearch() {
+        skipIfReadOnly();
+        createTestEntry();
+        on_exit cleanupTestEntry();
+        LdapClient ldap = getClient();
+        code get = list<auto> sub (string filter) {
+            return keys ldap.search({"base": peopledn, "filter": filter});
+        };
+
+        foreach string value in ("x)(uid=*", "a*b", "back\\slash \\2a", "(all)", "Lučić") {
+            ldap.modify(testEntryDn, {"mod": "replace", "attr": "description", "value": value});
+            assertEq((testEntryDn,), get(sprintf("(description=%s)", LdapFilter::escape(value))), value);
+        }
+        # without the escape these find entries
+        foreach string value in ("*", "qore*", "x)(cn=*") {
+            string escaped = LdapFilter::escape(value);
+            assertEq((), get(sprintf("(|(uid=%s)(cn=%s))", escaped, escaped)), value);
+        }
+        assertTrue(inlist(testEntryDn, get(sprintf("(|(uid=%s))", "x)(cn=*"))));
+        # the value as binary
+        assertEq((testEntryDn,), get(sprintf("(uid=%s)", LdapFilter::escape(binary("qoretest")))));
     }
 
     #! Test LdapEntry class
