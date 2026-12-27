@@ -25,7 +25,7 @@
 %modern
 
 module LdapConnectionPool {
-    version = "1.0";
+    version = "1.0.1";
     desc = "LDAP connection pool implementation";
     author = "David Nichols <david@qore.org>";
     url = "https://qore.org";
@@ -78,6 +78,10 @@ pool.withConnection(sub(LdapClient ldap) {
 */
 
 /** @page ldapconnectionpoolreleasenotes LdapConnectionPool Release Notes
+
+    @section ldapconnectionpoolv101 LdapConnectionPool Module Version 1.0.1
+    - A connection is not taken for healthy if the server answers that it is not available
+      (<a href="https://github.com/qoretechnologies/qore/issues/10234">issue 10234</a>)
 
     @section ldapconnectionpoolv10 LdapConnectionPool Module Version 1.0
     - initial release

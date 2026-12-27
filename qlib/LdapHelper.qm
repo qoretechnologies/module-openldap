@@ -25,7 +25,7 @@
 %modern
 
 module LdapHelper {
-    version = "1.0";
+    version = "1.0.1";
     desc = "LDAP helper classes for entry management and search iteration";
     author = "David Nichols <david@qore.org>";
     url = "https://qore.org";
@@ -51,6 +51,14 @@ module LdapHelper {
 */
 
 /** @page ldaphelperreleasenotes LdapHelper Release Notes
+
+    @section ldaphelperv101 LdapHelper Module Version 1.0.1
+    - @ref LdapClientHelper::entryExists() raises an exception if the server refuses the search; before, it returned
+      \c False as for an entry that does not exist
+    - @ref LdapClientHelper::searchEntries() raises an exception if the search base does not exist; before, it returned an
+      empty list
+    - @ref LdapClientHelper::ping() returns \c False if the server answers that it is not available
+      (<a href="https://github.com/qoretechnologies/qore/issues/10234">issue 10234</a>)
 
     @section ldaphelperv10 LdapHelper Module Version 1.0
     - initial release
