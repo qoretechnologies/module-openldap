@@ -56,8 +56,8 @@ module LdapHelper {
 
     @section ldaphelperv11 LdapHelper Module Version 1.1
     - added @ref LdapFilter::escape() to use any value in a search filter
-    - @ref LdapUrl decodes percent-encoded characters, and @ref LdapUrl::toString() encodes them; invalid encodings raise
-      an exception
+    - @ref LdapUrl decodes percent-encoded characters, and @ref LdapUrl::toString() encodes them; invalid encodings
+      and hosts with characters that are delimiters in a URL raise an exception
     - @ref LdapDn::escape() escapes the character 0
     - @ref LdapDn accepts characters outside ASCII; before, its constructor, @ref LdapDn::escape(), and
       @ref LdapDn::unescape() raised an exception
@@ -1106,7 +1106,8 @@ public class LdapUrl {
         @param url the LDAP URL to parse
 
         @throw LDAP-URL-ERROR invalid URL format, including a percent sign without two hexadecimal digits, encoded bytes
-        that are not valid UTF-8, and an encoded character 0
+        that are not valid UTF-8, an encoded character 0, and a host with a space or one of the characters
+        <tt>/ ? # , [ ]</tt>, also if they are encoded
     */
     constructor(string url) {
         parse(url);
@@ -1221,6 +1222,11 @@ public class LdapUrl {
             } else {
                 host = LdapUrl::decode(host_part);
             }
+        }
+
+        # libldap would take a part of such a host for the host, or for other URLs
+        if (host =~ /[ \/?#,\[\]]/) {
+            throw "LDAP-URL-ERROR", sprintf("invalid host in LDAP URL: %y", host);
         }
 
         # parse path: base?attributes?scope?filter?extensions
