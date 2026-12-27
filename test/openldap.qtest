@@ -2054,6 +2054,13 @@ string sub method_variable_null(LdapClient ldap, string base) {
             assertEq("trailing\\ ", LdapDn::escape("trailing "));
         }
 
+        # the character 0 has only a hex pair
+        {
+            assertEq("\\00a\\00b\\00", LdapDn::escape("\0a\0b\0"));
+            assertEq("\0a\0b\0", LdapDn::unescape("\\00a\\00b\\00"));
+            assertEq("\\00\\ ", LdapDn::escape("\0 "));
+        }
+
         # simple DN still works
         {
             LdapDn dn("uid=test,ou=people,dc=example,dc=com");
@@ -2569,6 +2576,39 @@ string sub method_variable_null(LdapClient ldap, string base) {
             LdapUrl url(original);
             assertEq(original, url.toString());
         }
+
+        # percent-encoding (RFC 4516 2.1): the parts are decoded after they are split
+        {
+            string str = "ldap://ldap%2dhost/ou=a%20b%3f,o=%C3%A9?cn,s%6e?s%75b?(cn=50%25%5c2a)?!x=a%2cb,y%3d=c%3dd,%7a";
+            LdapUrl url(str);
+            assertEq("ldap-host", url.host);
+            assertEq("ou=a b?,o=é", url.baseDn);
+            assertEq(("cn", "sn"), url.attributes);
+            assertEq("sub", url.scope);
+            assertEq("(cn=50%\\2a)", url.filter);
+            assertEq({"!x": "a,b", "y=": "c=d", "z": ""}, url.extensions);
+            hash<auto> opts = url.toSearchOpts();
+            assertEq("ou=a b?,o=é", opts.base);
+            assertEq("(cn=50%\\2a)", opts.filter);
+            assertEq(LDAP_SCOPE_SUBTREE, opts.scope);
+            # and encoded again
+            string encoded = url.toString();
+            assertRegex("^[!-~]+$", encoded);
+            LdapUrl url2(encoded);
+            assertEq((url.baseDn, url.attributes, url.scope, url.filter),
+                (url2.baseDn, url2.attributes, url2.scope, url2.filter));
+            assertEq(encoded, url2.toString());
+            # a plus sign is no space
+            assertEq("cn=a+sn=b", new LdapUrl("ldap://h/cn=a+sn=b").baseDn);
+            assertEq("cn=%41", new LdapUrl("ldap://h/cn=%2541").baseDn, "decoded once");
+        }
+
+        # no hexadecimal digits, no UTF-8, and a character 0
+        foreach string part in ("%", "a%4", "%zz", "%e9", "%00") {
+            foreach string pre in ("ldap://", "ldap://h/", "ldap://h/?", "ldap://h/???", "ldap://h/????", "ldap://h/????x=") {
+                assertThrows("LDAP-URL-ERROR", sub () { new LdapUrl(pre + part); });
+            }
+        }
     }
 
     #! Test schema introspection
@@ -2936,6 +2976,32 @@ string sub method_variable_null(LdapClient ldap, string base) {
         {
             string unescaped = LdapDn::unescape("caf\\c3\\a9");
             assertEq("café", unescaped);
+        }
+
+        # characters that have more than one byte
+        {
+            LdapDn dn("CN=Jörg \\+ Müller\\ +sn=é,OU=Köln,DC=éé");
+            assertEq(("CN=Jörg \\+ Müller\\ +sn=é", "OU=Köln", "DC=éé"), dn.rdnStrings);
+            assertEq("CN", dn.getRdnType());
+            assertEq("OU=Köln,DC=éé", dn.getParent());
+            assertEq(3, dn.depth());
+            assertTrue(dn.isChildOf("DC=éé"));
+            assertFalse(dn.isChildOf("DC=é"));
+            foreach string value in ("é", "Jörg, Müller", "é ", " é", "#é=", "日本 語\\") {
+                assertEq(value, LdapDn::unescape(LdapDn::escape(value)));
+                assertEq(value, new LdapDn("cn=" + LdapDn::escape(value) + ",dc=é").getRdnValue());
+            }
+            assertEq("é\\ ", LdapDn::escape("é "));
+            assertEq("é", LdapDn::unescape("é\\"));
+        }
+
+        # a space at the end is a part of the value only if it is escaped
+        {
+            assertEq("a ", new LdapDn("cn=a\\  ,dc=b").getRdnValue());
+            assertEq("a\\", new LdapDn("cn=a\\\\  ,dc=b").getRdnValue());
+            assertEq("a\\ ", new LdapDn("cn=a\\\\\\ ").getRdnValue());
+            assertEq("a", new LdapDn(" cn = a , dc=b").getRdnValue());
+            assertEq((" ", "b "), map $1.value, new LdapDn("cn=\\ +sn=b\\ ,dc=c").getRdnComponents());
         }
 
         # escaped leading space inside value

@@ -156,6 +156,15 @@ class SearchResultTest inherits QUnit::Test {
         assertEq(({"size": 2, "cookie": binary()}, {"size": 2, "cookie": cookie}, {"size": 2, "cookie": binary()}),
             server.getPages());
 
+        # a control that cannot be read is not the one of the last page
+        foreach binary control in (binary(), <00>, <3000>, <3003020100>, <300502010004ff>, <3006020100040500>) {
+            foreach hash<auto> h in ({}, {"page-cookie": binary()}) {
+                server.answer(({"entries": ("cn=a",), "result": Success, "control": control},));
+                assertThrows("LDAP-ERROR", "ldap_parse_pageresponse_control", \ldap.search(), opts + h,
+                    control.toHex());
+            }
+        }
+
         server.answer(());
         foreach hash<auto> bad in ({"page-cookie": "x"}, {"page-cookie": binary(), "page-size": 0},
                 {"page-cookie": binary(), "page-size": NOTHING}, {"page-cookie": <01>, "page-size": -1}) {
@@ -475,7 +484,18 @@ class SearchResultTest inherits QUnit::Test {
         # an error is not taken for a server without ranges
         assertThrows("LDAP-RESULT-ERROR", get, (({"result": NoAccess},),));
         assertThrows("LDAP-RESULT-ERROR", get, ((page(), {"result": NoAccess}),));
-        assertThrows("LDAP-RESULT-ERROR", get, ((page("member;range=0-1", "a"), {"result": NoAccess}),));
+        assertThrows("LDAP-RESULT-ERROR", get, ((page("member;range=0-0", "a"), {"result": NoAccess}),));
+
+        # the number of values does not agree with the range; the last one does not say how many it has
+        foreach list<auto> bad in (("0-1", "a"), ("0-1", ("a", "b", "c")), ("0-1", NOTHING), ("0-0", ("a", "b"))) {
+            assertThrows("LDAP-AD-ERROR", sub () {
+                get((page("member;range=" + bad[0], bad[1]), page("member;range=2-*", "x")));
+            });
+        }
+        assertThrows("LDAP-AD-ERROR", sub () {
+            get((page("member;range=0-1", ("a", "b")), page("member;range=2-3", "c"), page("member;range=4-*", "x")));
+        });
+        assertEq(("a",), get((page("member;range=0-0", "a"), page("member;range=1-*"))));
     }
 
     poolTest() {
@@ -752,10 +772,10 @@ class FakeLdapServer {
             FakeLdapServer::send(s, id, FakeLdapServer::ber(SearchReference, FakeLdapServer::str(uri)));
         }
         *binary answer_controls;
-        if (exists a.cookie) {
+        if (exists a.cookie || exists a.control) {
             answer_controls = FakeLdapServer::ber(Controls, FakeLdapServer::ber(Sequence,
                 FakeLdapServer::str(LDAP_CONTROL_PAGEDRESULTS) + FakeLdapServer::ber(OctetString,
-                    FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Integer, <00>)
+                    a.control ?? FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Integer, <00>)
                         + FakeLdapServer::ber(OctetString, binary(a.cookie))))));
         }
         FakeLdapServer::send(s, id, FakeLdapServer::result(SearchDone, a.result), answer_controls);

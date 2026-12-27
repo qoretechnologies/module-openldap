@@ -16,7 +16,7 @@ if COND_SINGLE_COMPILATION_UNIT
 OPENLDAP_SOURCES = single-compilation-unit.cpp
 single-compilation-unit.cpp: $(GENERATED_SOURCES)
 else
-OPENLDAP_SOURCES = openldap-module.cpp QC_LdapClient.cpp
+OPENLDAP_SOURCES = LdapReferrals.cpp openldap-module.cpp QC_LdapClient.cpp
 nodist_openldap_la_SOURCES = $(GENERATED_SOURCES)
 endif
 

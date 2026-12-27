@@ -16,12 +16,34 @@
 
     @subsection openldap_rel202_fixes Bug Fixes
 
+    - LDAP connections are refused where the network or the filesystem is restricted:
+      @ref OpenLdap::LdapClient "LdapClient" raises \c NETWORK-ACCESS-DENIED in its constructor,
+      @ref OpenLdap::LdapClient::copy() "copy()" and every method that can connect for code whose sandbox restricts
+      outgoing network connections or filesystem access; a filesystem restriction alone is enough.  The refusal does
+      not depend on the target: a sandbox that restricts any outgoing network or filesystem access refuses every LDAP
+      connection, also to a host that the network policy would otherwise allow
+    - A client that trusted code created and gives to code whose sandbox restricts the network or the filesystem is
+      refused as well; a capability (\c SandboxManager::createSystemPolicyCall()) is the way to lend a connection
+    - @ref ldapconnectionpoolintro "LdapConnectionPool" keeps its count of connections when a new connection fails,
+      and keeps a connection whose health check is refused by the sandbox (the refusal is raised to the caller);
+      before, each failure used up a place in the pool
     - The \c starttls option of @ref OpenLdap::LdapClient "LdapClient" makes the \c STARTTLS request the first one on
       each connection; before, connections failed now and then with an "Operations error", as an empty search was sent
       first, which the server could still count as outstanding. The timeout of
       @ref OpenLdap::LdapClient::bind() "LdapClient::bind()" also applies to the request, and a client whose connection
       cannot be made secure in this method has no session until it is bound again. The module needs OpenLDAP 2.5.4 or
       later for this
+    - Connections that follow a referral use the same TLS settings; if that is not possible, the operation raises an
+      \c LDAP-ERROR exception; before, such a search returned the other entries. Use the \c no-referrals option of the
+      client if the references are not needed, for example in searches from the root of an Active Directory domain
+    - The timeout also applies to connecting to the server and to the TLS handshake; before, a server that did not
+      complete the handshake blocked @ref OpenLdap::LdapClient "LdapClient" without a limit
+    - A search raises an \c LDAP-ERROR exception if the paged results control of the server cannot be read; before, the
+      page was taken for the last one
+    - @ref LdapUrl decodes percent-encoded characters, @ref LdapDn::escape() escapes the character 0, and @ref LdapDn
+      accepts characters outside ASCII
+    - @ref ActiveDirectoryClient::getRangedAttribute() raises an \c LDAP-AD-ERROR exception if the number of values that
+      the server returned does not agree with the range
     - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval, such as
       OpenLDAP; before, it returned an empty list as for a group without members. If a server does not return the next
       range, an \c LDAP-AD-ERROR exception is raised; before, the values up to there were returned

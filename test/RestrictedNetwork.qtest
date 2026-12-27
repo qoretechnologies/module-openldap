@@ -1,0 +1,585 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires qore >= 3.0
+%requires QUnit
+%requires FsUtil
+%requires openldap
+%requires LdapAsync
+%requires LdapConnectionPool
+
+%exec-class RestrictedNetworkTest
+
+#! LDAP connections are refused where the network or the filesystem is restricted
+/** Local listeners (TCP and a local socket) answer the requests of the client like an LDAP server and count the
+    connections and requests that arrive; no LDAP server is used.  Code that a sandbox restricting outgoing network
+    connections or filesystem access governs is refused by the constructor, copy() and every method that can connect,
+    before any connection or request arrives, whatever the URI is; without a sandbox, with a sandbox that restricts
+    nothing (also one that denies binding) and inside a system-policy capability of trusted code
+    (SandboxManager::createSystemPolicyCall()), the client is used as before.  A
+    SandboxManager::callWithSystemPolicy() barrier masks the caller's network and filesystem policy for its duration
+    but not object or callback provenance: a connection made by code (a closure, or the client object) created while
+    serving the restricted caller keeps that caller's policy and is still refused, while a connection made by trusted
+    code created before the restricted caller runs connects through the barrier.
+*/
+class RestrictedNetworkTest inherits QUnit::Test {
+    private {
+        string dir;
+        LdapPeer local;
+        LdapPeer peer;
+        LdapPeer referrer;
+        string uri;
+        string local_uri;
+
+        #! the code of the sandboxed Programs
+        const SandboxCode = "%requires openldap
+%requires LdapAsync
+%requires LdapConnectionPool
+hash<auto> sub construct(string uri) {
+    try {
+        OpenLdap::LdapClient c(uri, {\"timeout\": 15s});
+        return {\"err\": \"none\", \"client\": c};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+hash<auto> sub call(object c, string meth, *softlist<auto> args) {
+    try {
+        auto v = call_object_method_args(c, meth, args);
+        return {\"err\": \"none\", \"v\": v};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+hash<auto> sub copy(object c) {
+    try {
+        object c2 = c.copy();
+        return {\"err\": \"none\", \"client\": c2};
+    } catch (hash<ExceptionInfo> ex) {
+        return {\"err\": ex.err, \"desc\": ex.desc};
+    }
+}
+auto sub run(code c) {
+    return c();
+}
+code sub make_connect(string uri) {
+    return string sub () {
+        try {
+            OpenLdap::LdapClient c(uri, {\"timeout\": 15s});
+            return \"none\";
+        } catch (hash<ExceptionInfo> ex) {
+            return ex.err;
+        }
+    };
+}
+string sub async_search(string uri) {
+    LdapAsyncClient a(uri, {\"timeout\": 15s});
+    try {
+        a.searchAsync({\"base\": \"dc=test\", \"filter\": \"(objectClass=*)\"}).get(30s);
+        return \"none\";
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+}
+string sub new_pool(string uri) {
+    try {
+        LdapConnectionPool pool(uri, {\"timeout\": 15s}, {\"min_connections\": 1});
+        return \"none\";
+    } catch (hash<ExceptionInfo> ex) {
+        return ex.err;
+    }
+}
+";
+
+        #! the methods that can connect, with valid arguments
+        const Methods = {
+            "bind": ("bind", ({"binddn": "cn=test", "password": "FAKEPWLDAP"},)),
+            "saslBind": ("saslBind", ({"mechanism": "EXTERNAL"},)),
+            "search": ("search", ({"base": "dc=test", "filter": "(objectClass=*)"},)),
+            "paged search": ("search", ({"base": "dc=test", "filter": "(objectClass=*)", "page-size": 10},)),
+            "add": ("add", ("cn=test", {"objectClass": "top"})),
+            "modify": ("modify", ("cn=test", ({"mod": "add", "attr": "description", "value": "x"},))),
+            "del": ("del", ("cn=test",)),
+            "compare": ("compare", ("cn=test", "cn", "test")),
+            "rename": ("rename", ("cn=test", "cn=test2", "dc=test")),
+            "passwd": ("passwd", ("cn=test", "FAKEPWLDAP", "FAKEPWLDAP2")),
+            "txnStart": ("txnStart", ()),
+            "txnEnd": ("txnEnd", (<0102>, False)),
+            "extendedOp": ("extendedOp", ("1.3.6.1.4.1.4203.1.11.3",)),
+        };
+    }
+
+    constructor() : QUnit::Test("RestrictedNetworkTest", "1.0", \ARGV) {
+        dir = make_tmp_dir("ldap");
+        local = new LdapPeer(dir + "/s");
+        local_uri = "ldapi://" + replace(dir + "/s", "/", "%2F");
+        peer = new LdapPeer();
+        referrer = new LdapPeer(NOTHING, local_uri + "/dc=test??sub");
+        uri = "ldap://127.0.0.1:" + peer.port;
+        addTestCase("no sandbox", \testNoSandbox());
+        addTestCase("the constructor is refused where the network is restricted", \testConstructorRefused());
+        addTestCase("every method that can connect is refused", \testMethodsRefused());
+        addTestCase("every URI is refused where the filesystem is restricted", \testFilesystemRestricted());
+        addTestCase("a referral is refused where the filesystem is restricted", \testReferral());
+        addTestCase("a sandbox that restricts nothing", \testOpenSandbox());
+        addTestCase("a sandbox that restricts only binding", \testBindPolicy());
+        addTestCase("a closure of the sandboxed Program", \testSandboxedClosure());
+        addTestCase("a policy barrier", \testPolicyBarrier());
+        addTestCase("a policy barrier whose code was made before", \testPolicyBarrierMadeBefore());
+        addTestCase("a system-policy capability", \testCapability());
+        addTestCase("asynchronous operations", \testAsync());
+        addTestCase("a connection pool", \testPool());
+        on_exit {
+            peer.stop();
+            referrer.stop();
+            local.stop();
+            remove_tree(dir);
+        }
+        set_return_value(main());
+    }
+
+    #! a sandboxed Program
+    private Program sandboxed(SandboxManager sm) {
+        Program p(PO_NEW_STYLE);
+        p.setSandboxManager(sm);
+        p.parse(SandboxCode, "sandbox");
+        return p;
+    }
+
+    #! a sandbox that restricts outgoing network connections but allows the listener's address
+    private SandboxManager restricting() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        sm.addNetworkDeniedIPRange("10.0.0.0/8");
+        assertTrue(sm.networkRestricts());
+        assertFalse(sm.filesystemRestricts());
+        return sm;
+    }
+
+    #! a sandbox that restricts only filesystem access
+    private SandboxManager filesystemOnly() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(False);
+        assertTrue(sm.filesystemRestricts());
+        return sm;
+    }
+
+    #! the connections and requests that arrived at the listeners
+    private hash<auto> counts() {
+        return {"tcp": peer.counts(), "referrer": referrer.counts(), "local": local.counts()};
+    }
+
+    #! adds the given connections and requests to the counts of a listener
+    private hash<auto> plus(hash<auto> c, string listener, int accepted, int requests) {
+        c{listener} = {"accepted": c{listener}.accepted + accepted, "requests": c{listener}.requests + requests};
+        return c;
+    }
+
+    testNoSandbox() {
+        hash<auto> before = counts();
+        OpenLdap::LdapClient c(uri, {"timeout": 15s});
+        assertEq(plus(before, "tcp", 1, 1), counts());
+        c.search({"base": "dc=test", "filter": "(objectClass=*)"});
+        assertEq(plus(before, "tcp", 1, 2), counts());
+
+        # copy() and bind() make a new session
+        before = counts();
+        OpenLdap::LdapClient c2 = c.copy();
+        assertEq(plus(before, "tcp", 1, 1), counts(), "copy");
+        before = counts();
+        c.bind({"binddn": "cn=test", "password": "FAKEPWLDAP"});
+        assertEq(plus(before, "tcp", 1, 2), counts(), "bind");
+        before = counts();
+        c2.search({"base": "dc=test", "filter": "(objectClass=*)"});
+        c.search({"base": "dc=test", "filter": "(objectClass=*)"});
+        assertEq(plus(before, "tcp", 0, 2), counts(), "both sessions are in use");
+    }
+
+    testConstructorRefused() {
+        Program p = sandboxed(restricting());
+        hash<auto> before = counts();
+        hash<auto> r = p.callFunction("construct", uri);
+        assertEq("NETWORK-ACCESS-DENIED", r.err);
+        assertRegex("LDAP connections are refused where the network or the filesystem is restricted", r.desc);
+        assertEq(before, counts(), "no connection arrives");
+
+        # a closure of trusted code that the sandboxed code runs
+        before = counts();
+        r = p.callFunction("run", auto sub () {
+            try {
+                OpenLdap::LdapClient c("ldap://127.0.0.1:" + peer.port, {"timeout": 15s});
+                return {"err": "none"};
+            } catch (hash<ExceptionInfo> ex) {
+                return {"err": ex.err};
+            }
+        });
+        assertEq("NETWORK-ACCESS-DENIED", r.err);
+        assertEq(before, counts(), "no connection arrives");
+    }
+
+    testMethodsRefused() {
+        # a client that trusted code created and gives to sandboxed code
+        OpenLdap::LdapClient c(uri, {"timeout": 15s});
+        Program p = sandboxed(restricting());
+        hash<auto> before = counts();
+        hash<auto> errs = {};
+        foreach hash<auto> m in (Methods.pairIterator()) {
+            errs{m.key} = p.callFunction("call", c, m.value[0], m.value[1]).err;
+        }
+        errs.copy = p.callFunction("copy", c).err;
+        hash<auto> expected = map {$1: "NETWORK-ACCESS-DENIED"}, keys errs;
+        assertEq(expected, errs);
+        assertEq(before, counts(), "no connection or request arrives");
+
+        # methods that make no connection
+        assertEq({"err": "none", "v": uri}, p.callFunction("call", c, "getUri"));
+        assertEq({"err": "none", "v": False}, p.callFunction("call", c, "isSecure"));
+
+        # the refused bind left the session intact for trusted code
+        before = counts();
+        c.search({"base": "dc=test", "filter": "(objectClass=*)"});
+        assertEq(plus(before, "tcp", 0, 1), counts());
+    }
+
+    testFilesystemRestricted() {
+        Program p = sandboxed(filesystemOnly());
+        # the forms of a URI that libldap reads; each one names the local socket or the TCP listener
+        list<string> uris = (
+            local_uri,
+            "ldap://127.0.0.1:1 " + local_uri,
+            "ldap://127.0.0.1:1," + local_uri,
+            " " + local_uri,
+            "<" + local_uri + ">",
+            "URL:" + local_uri,
+            "<URL:" + local_uri + ">",
+            uri,
+        );
+        hash<auto> before = counts();
+        hash<auto> errs = map {$1: p.callFunction("construct", $1).err}, uris;
+        hash<auto> expected = map {$1: "NETWORK-ACCESS-DENIED"}, uris;
+        assertEq(expected, errs);
+        assertEq(before, counts(), "no connection arrives");
+    }
+
+    testReferral() {
+        # a server that answers a search with a referral to the local socket
+        OpenLdap::LdapClient c("ldap://127.0.0.1:" + referrer.port, {"timeout": 15s});
+        Program p = sandboxed(filesystemOnly());
+        hash<auto> before = counts();
+        hash<auto> r = p.callFunction("call", c, "search", {"base": "dc=test", "filter": "(objectClass=*)"});
+        assertEq("NETWORK-ACCESS-DENIED", r.err);
+        assertEq(before, counts(), "no connection or request arrives");
+
+        # trusted code follows the referral to the local socket
+        before = counts();
+        c.search({"base": "dc=test", "filter": "(objectClass=*)"});
+        hash<auto> after = counts();
+        assertEq(before.referrer.requests + 1, after.referrer.requests);
+        assertEq(before.local.accepted + 1, after.local.accepted, "the referral is followed");
+    }
+
+    #! sandboxed code connects and searches
+    private hash<auto> connectAndSearch(SandboxManager sm) {
+        Program p = sandboxed(sm);
+        hash<auto> before = counts();
+        hash<auto> r = p.callFunction("construct", uri);
+        string c_err = r.err;
+        *string s_err = r.client ? p.callFunction("call", r.client, "search",
+            {"base": "dc=test", "filter": "(objectClass=*)"}).err : NOTHING;
+        return {"construct": c_err, "search": s_err, "arrived": counts() == plus(before, "tcp", 1, 2)};
+    }
+
+    testOpenSandbox() {
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(True);
+        sm.setFilesystemDefaultPolicy(True);
+        assertEq({"construct": "none", "search": "none", "arrived": True}, connectAndSearch(sm));
+    }
+
+    testBindPolicy() {
+        SandboxManager sm();
+        if (!sm.hasCallableMethod("setNetworkBindDefaultPolicy")) {
+            testSkip("this Qore has no policy for binding and listening");
+        }
+        hash<auto> results = {};
+        foreach bool deny in (False, True) {
+            sm = new SandboxManager();
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+            if (deny) {
+                call_object_method(sm, "setNetworkBindDefaultPolicy", False);
+            }
+            results{deny ? "binding denied" : "no bind policy"} = connectAndSearch(sm);
+        }
+        hash<auto> ok = {"construct": "none", "search": "none", "arrived": True};
+        assertEq({"no bind policy": ok, "binding denied": ok}, results);
+    }
+
+    testSandboxedClosure() {
+        Program p = sandboxed(restricting());
+        code connect = p.callFunction("make_connect", uri);
+        hash<auto> before = counts();
+        # trusted code runs a closure of the sandboxed Program
+        assertEq("NETWORK-ACCESS-DENIED", connect());
+        # also inside a policy barrier, which does not lift the sandbox of the Program that is entered
+        assertEq("NETWORK-ACCESS-DENIED", SandboxManager::callWithSystemPolicy(connect));
+        assertEq(before, counts(), "no connection arrives");
+    }
+
+    testPolicyBarrier() {
+        Program p = sandboxed(restricting());
+        hash<auto> before = counts();
+        # Sandboxed code calls trusted code that enters a system-policy barrier and makes a client there.  A
+        # callWithSystemPolicy() barrier masks the caller's network/filesystem policy for its duration, but object and
+        # callback provenance stays in force: the closure (and the client object it makes) are created while serving
+        # the sandboxed caller, so they keep that caller's policy and the LDAP connection is still refused.  Code
+        # created before the sandboxed caller runs connects through the barrier (see testPolicyBarrierMadeBefore());
+        # trusted code can also lend a connection with a capability (createSystemPolicyCall(), see testCapability()).
+        hash<auto> r = p.callFunction("run", auto sub () {
+            return SandboxManager::callWithSystemPolicy(hash<auto> sub () {
+                try {
+                    OpenLdap::LdapClient c(uri, {"timeout": 15s});
+                    return {"err": "none"};
+                } catch (hash<ExceptionInfo> ex) {
+                    return {"err": ex.err, "desc": ex.desc};
+                }
+            });
+        });
+        assertEq("NETWORK-ACCESS-DENIED", r.err);
+        assertEq(before, counts(), "no connection arrives");
+    }
+
+    testPolicyBarrierMadeBefore() {
+        # The closure is created by trusted code before any sandboxed code runs, so it carries no sandbox provenance.
+        # Sandboxed code calls trusted code that invokes it: without a barrier the sandboxed caller's network policy is
+        # inherited and the connection is refused, but through callWithSystemPolicy() the barrier masks that policy
+        # and - the closure having no provenance of its own - the LDAP connection is made.  Contrast testPolicyBarrier(),
+        # where the closure is created while serving the sandboxed caller, keeps its provenance and is refused.
+        code connect = hash<auto> sub () {
+            try {
+                OpenLdap::LdapClient c(uri, {"timeout": 15s});
+                return {"err": "none"};
+            } catch (hash<ExceptionInfo> ex) {
+                return {"err": ex.err, "desc": ex.desc};
+            }
+        };
+        Program p = sandboxed(restricting());
+        hash<auto> before = counts();
+        # no barrier: the sandboxed caller's network policy is inherited, so the connection is refused
+        hash<auto> no_barrier = p.callFunction("run", auto sub () {
+            return connect();
+        });
+        assertEq("NETWORK-ACCESS-DENIED", no_barrier.err);
+        assertEq(before, counts(), "no connection arrives without the barrier");
+        # through the barrier: the caller's policy is masked and the pre-made closure has no provenance, so it connects
+        hash<auto> barrier = p.callFunction("run", auto sub () {
+            return SandboxManager::callWithSystemPolicy(connect);
+        });
+        assertEq("none", barrier.err);
+        assertEq(plus(before, "tcp", 1, 1), counts(), "exactly the barriered connection arrives");
+    }
+
+    testCapability() {
+        # registered by trusted code before the sandboxed code runs
+        code connect = SandboxManager::createSystemPolicyCall(OpenLdap::LdapClient sub (string u) {
+            return new OpenLdap::LdapClient(u, {"timeout": 15s});
+        });
+        Program p = sandboxed(restricting());
+        hash<auto> before = counts();
+        hash<auto> r = p.callFunction("run", auto sub () {
+            try {
+                return {"err": "none", "client": connect(uri)};
+            } catch (hash<ExceptionInfo> ex) {
+                return {"err": ex.err, "desc": ex.desc};
+            }
+        });
+        assertEq("none", r.err);
+        assertEq(plus(before, "tcp", 1, 1), counts());
+    }
+
+    testAsync() {
+        hash<auto> before = counts();
+        # the operation runs in a thread that the sandboxed code starts
+        string err = sandboxed(restricting()).callFunction("async_search", uri);
+        assertEq("NETWORK-ACCESS-DENIED", err);
+        assertEq(before, counts(), "no connection arrives");
+    }
+
+    testPool() {
+        Program p = sandboxed(restricting());
+        hash<auto> results = {};
+        hash<auto> before = counts();
+        # sandboxed code creates a pool
+        results."new pool" = p.callFunction("new_pool", uri);
+
+        # a pool that trusted code created and gives to sandboxed code
+        LdapConnectionPool pool(uri, {"timeout": 15s}, {"min_connections": 1, "max_connections": 2,
+            "wait_timeout": 2});
+        hash<auto> created = counts();
+        # an available connection: the health check is refused, and the connection stays in the pool
+        results."health check" = map p.callFunction("call", pool, "get").err, xrange(3);
+        results."after health check" = pool.getStats(){"total", "available", "in_use"};
+        # trusted code takes the connection; a new connection is refused, and its place is given back
+        LdapClient c1 = pool.get();
+        results."new connection" = map p.callFunction("call", pool, "get").err, xrange(3);
+        results."after new connection" = pool.getStats(){"total", "available", "in_use"};
+        # trusted code gets a second connection
+        hash<auto> middle = counts();
+        LdapClient c2 = pool.get();
+        results.trusted = pool.getStats(){"total", "available", "in_use"};
+        pool.release(c1);
+        pool.release(c2);
+
+        list<string> denied = ("NETWORK-ACCESS-DENIED", "NETWORK-ACCESS-DENIED", "NETWORK-ACCESS-DENIED");
+        assertEq({
+            "new pool": "NETWORK-ACCESS-DENIED",
+            "health check": denied,
+            "after health check": {"total": 1, "available": 1, "in_use": 0},
+            "new connection": denied,
+            "after new connection": {"total": 1, "available": 0, "in_use": 1},
+            "trusted": {"total": 2, "available": 0, "in_use": 2},
+        }, results);
+        # the pool's first connection, its health check for trusted code, then the second connection
+        assertEq(plus(before, "tcp", 1, 1), created, "the sandboxed pool made no connection");
+        assertEq(plus(created, "tcp", 0, 1), middle, "the refused calls made no connection or request");
+        assertEq(plus(middle, "tcp", 1, 1), counts());
+    }
+}
+
+#! a local listener that answers the requests of the client like an LDAP server
+class LdapPeer {
+    public {
+        int port;
+    }
+
+    private {
+        Socket s();
+        Mutex m();
+        Counter done(1);
+        int accepted = 0;
+        int requests = 0;
+        bool stopped;
+        #! a URI that searches after the first one are referred to
+        *string referral;
+    }
+
+    #! listens on a local socket if a path is given, otherwise on a TCP port of 127.0.0.1
+    constructor(*string path, *string referral) {
+        self.referral = referral;
+        if (path) {
+            s.bindUNIX(path);
+        } else {
+            s.bindINET("127.0.0.1", "0", True);
+        }
+        s.listen(16);
+        if (!path) {
+            port = s.getSocketInfo().port;
+        }
+        background run();
+    }
+
+    #! the connections and requests that arrived
+    hash<auto> counts() {
+        AutoLock al(m);
+        return {"accepted": accepted, "requests": requests};
+    }
+
+    stop() {
+        stopped = True;
+        s.shutdown();
+        s.close();
+        done.waitForZero();
+    }
+
+    private run() {
+        on_exit done.dec();
+        while (!stopped) {
+            *Socket c;
+            try {
+                c = s.accept();
+            } catch () {
+                return;
+            }
+            {
+                AutoLock al(m);
+                ++accepted;
+            }
+            background serve(c);
+        }
+    }
+
+    #! the BER encoding of a length
+    private static string berLength(int n) {
+        if (n < 0x80) {
+            return sprintf("%02x", n);
+        }
+        if (n < 0x100) {
+            return sprintf("81%02x", n);
+        }
+        return sprintf("82%04x", n);
+    }
+
+    #! a BER element in hex
+    private static string tlv(string tag, string value) {
+        return tag + berLength(value.size() / 2) + value;
+    }
+
+    #! an LDAP message in hex
+    private static binary message(int id, string op) {
+        return parse_hex_string(tlv("30", tlv("02", sprintf("%02x", id)) + op));
+    }
+
+    #! answers searches and binds with success, ends the connection at an unbind or another request
+    private serve(Socket c) {
+        on_exit c.close();
+        try {
+            while (True) {
+                binary h = c.recvBinary(2, 15s);
+                int len = h[1];
+                if (len & 0x80) {
+                    binary lb = c.recvBinary(len & 0x7f, 15s);
+                    len = 0;
+                    for (int i = 0; i < lb.size(); ++i) {
+                        len = (len << 8) | lb[i];
+                    }
+                }
+                binary body = c.recvBinary(len, 15s);
+                # the message ID and the operation
+                int idlen = body[1];
+                int id = 0;
+                for (int i = 0; i < idlen; ++i) {
+                    id = (id << 8) | body[2 + i];
+                }
+                int op = body[2 + idlen];
+                if (op == 0x42) {
+                    # unbind
+                    return;
+                }
+                {
+                    AutoLock al(m);
+                    ++requests;
+                }
+                if (op == 0x63 && referral && id > 1) {
+                    # a search result done message with the result code "referral"
+                    c.send(message(id, tlv("65", "0a010a04000400" + tlv("a3", tlv("04", binary(referral).toHex())))));
+                    continue;
+                }
+                # a search request gets a search result done message, a bind request a bind response
+                if (op == 0x63 || op == 0x60) {
+                    c.send(message(id, tlv(op == 0x63 ? "65" : "61", "0a010004000400")));
+                    continue;
+                }
+                return;
+            }
+        } catch () {
+        }
+    }
+}

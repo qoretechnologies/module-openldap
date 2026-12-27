@@ -45,6 +45,30 @@ module LdapActiveDirectory {
     automatic paged search, range retrieval for large multi-valued attributes,
     objectGUID/objectSid decoding, and deleted object search.
 
+    @section ldapadsearch Searches
+
+    - A domain controller returns at most 1000 entries for a search without paging; @ref ActiveDirectoryClient reads all
+      pages
+    - It returns the values of an attribute with many values, such as \c member of a large group, in ranges of 1500; see
+      @ref ActiveDirectoryClient::getRangedAttribute()
+    - A search from the root of a domain also returns references to the ForestDnsZones, DomainDnsZones, and Configuration
+      partitions; see @ref ActiveDirectoryClient for the \c no-referrals option
+
+    @section ldapadgssapi Logins with Kerberos
+
+    For a login with GSSAPI (see \c LdapClient::saslBind() in the openldap module):
+    - With TLS, turn the security layer of SASL off with <tt>"ssf-max": 0</tt>; Active Directory closes the connection if
+      it is asked for a second layer inside TLS
+    - Without TLS, leave the option out: a domain controller requires the security layer by default, and answers with the
+      error "Strong(er) authentication required" without it
+    - If the address of the server resolves to another name than the one that its Kerberos service principal has, set
+      <tt>"nocanon": True</tt>; otherwise, the library asks for a ticket for that other name
+
+    @code{.py}
+ActiveDirectoryClient ad("ldap://dc.example.com", {"starttls": True, "no-referrals": True});
+ad.getClient().saslBind({"mechanism": "GSSAPI", "ssf-max": 0, "nocanon": True});
+    @endcode
+
     @subpage ldapactivedirectoryreleasenotes
 */
 
@@ -52,7 +76,8 @@ module LdapActiveDirectory {
 
     @section ldapactivedirectoryv101 LdapActiveDirectory Module Version 1.0.1
     - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval; before,
-      it returned an empty list. It raises an exception if a range is missing; before, it returned the values up to it
+      it returned an empty list. It raises an exception if a range is missing or does not have the number of values that
+      its name says; before, it returned the values that it got
 
     @section ldapactivedirectoryv10 LdapActiveDirectory Module Version 1.0
     - initial release
@@ -68,7 +93,8 @@ module LdapActiveDirectory {
     \c LDAP-RESULT-ERROR exception.  Create the client with the \c no-referrals option for such searches;
     the entries of the other servers are then missing without an error:
     @code{.py}
-ActiveDirectoryClient ad("ldap://dc.example.com", {"binddn": dn, "password": password, "no-referrals": True});
+ActiveDirectoryClient ad("ldap://dc.example.com", {"binddn": dn, "password": password, "starttls": True,
+    "no-referrals": True});
     @endcode
 */
 public class ActiveDirectoryClient inherits LdapClientHelper {
@@ -119,7 +145,7 @@ public class ActiveDirectoryClient inherits LdapClientHelper {
         do not have it: all values are read with a second search then.
 
         @throw LDAP-RESULT-ERROR the server refused the search, or the entry does not exist
-        @throw LDAP-AD-ERROR the server did not return the next range of the values
+        @throw LDAP-AD-ERROR the server did not return the next range of the values, or not all values of a range
     */
     list<auto> getRangedAttribute(string dn, string attrName, *timeout timeout) {
         list<auto> allValues = ();
@@ -151,7 +177,12 @@ public class ActiveDirectoryClient inherits LdapClientHelper {
                 throw "LDAP-AD-ERROR", sprintf("the server returned %y instead of the values from %d of "
                     "attribute %y of %y", key, low, attrName, dn);
             }
-            allValues += attrs{key} ?? ();
+            softlist<auto> values = attrs{key} ?? ();
+            if (range[1] != "*" && values.size() != int(range[1]) - low + 1) {
+                throw "LDAP-AD-ERROR", sprintf("the server returned %d value%s in %y of %y", values.size(),
+                    values.size() == 1 ? "" : "s", key, dn);
+            }
+            allValues += values;
             if (range[1] == "*") {
                 return allValues;
             }
