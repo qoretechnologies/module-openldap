@@ -44,6 +44,8 @@ class StartTlsTest inherits QUnit::Test {
         addTestCase("a refused STARTTLS", \refusedTest());
         addTestCase("a certificate for another host", \certificateTest());
         addTestCase("a server that does not answer", \timeoutTest());
+        addTestCase("a server that accepts no connection", \connectTimeoutTest());
+        addTestCase("an interrupted thread", \interruptTest());
         addTestCase("a request that is not answered", \abandonTest());
         addTestCase("a server that closes the connection", \closedTest());
         addTestCase("a failed bind() leaves no connection without TLS", \failedBindTest());
@@ -158,6 +160,82 @@ class StartTlsTest inherits QUnit::Test {
         server.start();
         ldap.bind(Login);
         assertEq({}, ldap.search(AnySearch));
+    }
+
+    #! The timeout also ends the attempt to connect, before any request
+    connectTimeoutTest() {
+        Socket listener();
+        listener.bindINET("127.0.0.1", 0);
+        listener.listen(1);
+        int port = listener.getSocketInfo().port;
+        # when the queue of the listener is full, the system does not answer new connections
+        list<Socket> queue = ();
+        bool full = False;
+        while (!full && queue.size() < 50) {
+            Socket s();
+            try {
+                s.connectINET("127.0.0.1", port, 500ms);
+                queue += s;
+            } catch (hash<ExceptionInfo> ex) {
+                full = True;
+            }
+        }
+        assertTrue(full);
+        foreach bool tls in (True, False) {
+            date start = now_us();
+            assertError("LDAP-ERROR", "ldap_connect\\(\\).*: (Can't contact LDAP server|Timed out)", sub () {
+                getClient({"starttls": tls, "timeout": 100ms}, sprintf("ldap://127.0.0.1:%d", port));
+            }, "starttls: " + tls);
+            assertLt(15s, now_us() - start);
+        }
+    }
+
+    #! Nothing more is sent, and no connection is made, for a thread that was cancelled
+    interruptTest() {
+        # the thread is cancelled while it waits for the answer to STARTTLS
+        int tid;
+        hash<auto> how = {"before_starttls": sub () { cancel_thread(tid); }};
+        code interrupted = *string sub (code call) {
+            Queue result();
+            background sub () {
+                tid = gettid();
+                try {
+                    call();
+                    result.push(NOTHING);
+                } catch (hash<ExceptionInfo> ex) {
+                    result.push(ex.err);
+                }
+            }();
+            return result.get();
+        };
+        server.start(how);
+        assertEq("THREAD-CANCELLED", interrupted(sub () { getClient(); }), "during STARTTLS");
+        assertEq((StartTls,), server.getRequests(), "no login is sent");
+
+        # the thread is still cancelled at the next connection
+        other.start();
+        object ldap = getClient(NOTHING, other.getUri());
+        hash<string, code> calls = {
+            "constructor()": sub () { getClient(NOTHING, other.getUri()); },
+            "copy()": sub () { ldap.copy(); },
+            "bind()": sub () { ldap.bind(Login); },
+        };
+        foreach hash<auto> i in (calls.pairIterator()) {
+            server.start(how);
+            other.start();
+            assertEq("THREAD-CANCELLED", interrupted(sub () {
+                try {
+                    getClient();
+                } catch (hash<ExceptionInfo> ex) {
+                }
+                i.value();
+            }), i.key);
+            assertEq((), other.getRequests(), i.key);
+        }
+        # and the client can be used again by another one
+        ldap.bind(Login);
+        assertTrue(ldap.isSecure());
+        assertEq((StartTls, Bind), other.getRequests());
     }
 
     #! The server is told that nobody waits for the answer any more
@@ -574,6 +652,7 @@ class TlsServer {
     #! Forgets the requests, and says how the next ones are answered
     /** @param how
         - \c code: the result code of STARTTLS
+        - \c before_starttls: called before STARTTLS is answered
         - \c silent: STARTTLS is not answered
         - \c stall: the server does not take part in the TLS handshake
         - \c unanswered: this number of requests is not answered
@@ -702,6 +781,9 @@ class TlsServer {
                 }
                 int result = 0;
                 if (op == ExtendedRequest && !tls) {
+                    if (h.before_starttls) {
+                        h.before_starttls();
+                    }
                     if (h.silent) {
                         continue;
                     }

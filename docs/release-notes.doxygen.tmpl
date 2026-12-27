@@ -33,6 +33,7 @@
       @ref OpenLdap::LdapClient::bind() "LdapClient::bind()" also applies to the request, and a client whose connection
       cannot be made secure in this method has no session until it is bound again. The module needs OpenLDAP 2.5.4 or
       later for this
+      (<a href="https://github.com/qoretechnologies/qore/issues/10337">issue 10337</a>)
     - Connections that follow a referral use the same TLS settings; if that is not possible, the operation raises an
       \c LDAP-ERROR exception; before, such a search returned the other entries. Use the \c no-referrals option of the
       client if the references are not needed, for example in searches from the root of an Active Directory domain
