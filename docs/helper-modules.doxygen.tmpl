@@ -150,6 +150,8 @@ writer.writeEntry("dc=example,dc=com", {"objectClass": ("top", "domain"), "dc": 
 ActiveDirectoryClient ad("ldap://dc.example.com:389", {
     "binddn": "cn=admin,dc=example,dc=com",
     "password": "admin",
+    # the root of a domain has references to other servers, which can refuse the search
+    "no-referrals": True,
 });
 
 # Automatic paged search (handles AD's 1000-entry limit)

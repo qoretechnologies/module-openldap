@@ -1,0 +1,491 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires qore >= 3.0
+%requires QUnit
+%requires openldap
+%requires LdapHelper
+%requires LdapConnectionPool
+
+%exec-class SearchResultTest
+
+#! A search that the server refuses or does not complete is not a search without results
+/** LdapClient::search() did not read the result code of a search: a refused one returned an empty hash, and one that
+    ended early the entries up to then (https://github.com/qoretechnologies/qore/issues/10234).  The answers come from
+    FakeLdapServer: no LDAP server is needed.
+*/
+class SearchResultTest inherits QUnit::Test {
+    private {
+        FakeLdapServer server();
+        # the server that the references of the first one name
+        FakeLdapServer other();
+
+        const Refused = 50;
+        const SizeLimit = 4;
+        const Base = "dc=test";
+        const Success = {"code": 0};
+        const NoAccess = {"code": Refused, "text": "no read access", "matched": "dc=known"};
+    }
+
+    constructor() : Test("LDAP search result test", "1.0", \ARGV) {
+        addTestCase("a search with success", \successTest());
+        addTestCase("a refused search", \refusedTest());
+        addTestCase("a search that ends early", \incompleteTest());
+        addTestCase("a paged search", \pagedTest());
+        addTestCase("references beside the entries", \referenceTest());
+        addTestCase("a reference that cannot be followed", \lostReferenceTest());
+        addTestCase("a referral as the answer", \referralTest());
+        addTestCase("LdapClientHelper", \helperTest());
+        addTestCase("LdapSchema", \schemaTest());
+        addTestCase("LdapConnectionPool keeps a connection whose check is refused", \poolTest());
+        set_return_value(main());
+    }
+
+    globalTearDown() {
+        server.stop();
+        other.stop();
+    }
+
+    private LdapClient getClient(*hash<auto> opts) {
+        return new LdapClient(server.getUri(), {"binddn": "cn=dummy", "password": "dummy", "timeout": 20s} + opts);
+    }
+
+    private static hash<auto> search(LdapClient ldap, *hash<auto> opts) {
+        try {
+            hash<auto> h = ldap.search({"base": Base, "filter": "(objectClass=*)"} + opts);
+            return {"found": keys h};
+        } catch (hash<ExceptionInfo> ex) {
+            return {"err": ex.err, "code": ex.arg};
+        }
+    }
+
+    #! The next search on the same connection is answered as if nothing had happened
+    private assertUsable(LdapClient ldap, string what) {
+        server.answer(({"entries": ("cn=next",), "result": Success},));
+        assertEq({"found": ("cn=next",)}, SearchResultTest::search(ldap), what + ": the next search");
+    }
+
+    successTest() {
+        LdapClient ldap = getClient();
+        server.answer(({"result": Success},));
+        assertEq({}, ldap.search({"base": Base, "filter": "(objectClass=*)"}), "there is no entry");
+        server.answer(({"entries": ("cn=a", "cn=b"), "result": Success},));
+        assertEq({"cn=a": {"cn": "value"}, "cn=b": {"cn": "value"}},
+            ldap.search({"base": Base, "filter": "(objectClass=*)"}));
+    }
+
+    refusedTest() {
+        LdapClient ldap = getClient();
+        server.answer(({"result": NoAccess},));
+        try {
+            ldap.search({"base": Base, "filter": "(objectClass=*)"});
+            fail("the search was refused");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(("LDAP-RESULT-ERROR", Refused), (ex.err, ex.arg));
+            assertRegex("returned error code 50 .*LdapClient::search.*: no read access \\(matched: 'dc=known'\\)$",
+                ex.desc);
+        }
+        assertUsable(ldap, "refused");
+
+        server.answer(({"result": {"code": LDAP_NO_SUCH_OBJECT}},));
+        assertEq({"err": "LDAP-RESULT-ERROR", "code": LDAP_NO_SUCH_OBJECT}, SearchResultTest::search(ldap),
+            "no such search base");
+        assertUsable(ldap, "no such object");
+    }
+
+    incompleteTest() {
+        LdapClient ldap = getClient();
+        # size limit, time limit, administrative limit, unavailable
+        foreach int code in (SizeLimit, 3, 11, 52) {
+            server.answer(({"entries": ("cn=a", "cn=b"), "result": {"code": code}},));
+            assertEq({"err": "LDAP-RESULT-ERROR", "code": code}, SearchResultTest::search(ldap),
+                "no part of the entries is returned");
+            assertUsable(ldap, code.toString());
+        }
+    }
+
+    pagedTest() {
+        LdapClient ldap = getClient();
+        hash<auto> first = {"entries": ("cn=a", "cn=b"), "result": Success, "cookie": "page-2"};
+        server.answer((first, {"entries": ("cn=c",), "result": Success, "cookie": ""}));
+        assertEq({"found": ("cn=a", "cn=b", "cn=c")}, SearchResultTest::search(ldap, {"page-size": 2}));
+        assertEq(("", "page-2"), server.getCookies(), "the cookie of the first page is sent for the second one");
+
+        # the first page is refused, with and without a control in the answer; so is a later one
+        foreach hash<auto> i in (
+            {"pages": ({"result": NoAccess},), "code": Refused, "asked": 1},
+            {"pages": ({"result": NoAccess, "cookie": "page-2"},), "code": Refused, "asked": 1},
+            {"pages": (first, {"result": NoAccess}), "code": Refused, "asked": 2},
+            {"pages": (first, {"entries": ("cn=c",), "result": {"code": SizeLimit}, "cookie": "page-3"}),
+                "code": SizeLimit, "asked": 2},
+        ) {
+            server.answer(i.pages);
+            assertEq({"err": "LDAP-RESULT-ERROR", "code": i.code},
+                SearchResultTest::search(ldap, {"page-size": 2}));
+            assertEq(i.asked, server.getCookies().size(), "no page is asked for after the refused one");
+            assertUsable(ldap, "paged");
+        }
+    }
+
+    referenceTest() {
+        list<hash<auto>> pages = ({"entries": ("cn=a",), "references": (other.getUri() + "/dc=other",),
+            "result": Success},);
+        # not followed: they are no entries, and the search has ended with success
+        LdapClient ldap = getClient({"no-referrals": True});
+        foreach *hash<auto> opts in (NOTHING, {"page-size": 10}) {
+            server.answer(pages);
+            assertEq({"found": ("cn=a",)}, SearchResultTest::search(ldap, opts));
+        }
+        # followed by the library
+        ldap = getClient();
+        foreach *hash<auto> opts in (NOTHING, {"page-size": 10}) {
+            server.answer(pages);
+            other.answer(({"entries": ("cn=other",), "result": Success},));
+            assertEq({"found": ("cn=a", "cn=other")}, SearchResultTest::search(ldap, opts));
+        }
+    }
+
+    lostReferenceTest() {
+        list<hash<auto>> pages = ({"entries": ("cn=a",), "references": (other.getUri() + "/dc=other",),
+            "result": Success},);
+        # the library makes the error of the other server the result of the search: its entries are missing
+        LdapClient ldap = getClient();
+        server.answer(pages);
+        other.answer(({"result": {"code": 1, "text": "a bind is needed"}},));
+        assertEq({"err": "LDAP-RESULT-ERROR", "code": 1}, SearchResultTest::search(ldap));
+        # nobody listens there: the library ends the search with success, and gives the reference back
+        FakeLdapServer gone();
+        gone.stop();
+        pages[0].references = (gone.getUri() + "/dc=gone",);
+        ldap = getClient();
+        server.answer(pages);
+        assertEq({"found": ("cn=a",)}, SearchResultTest::search(ldap));
+    }
+
+    referralTest() {
+        list<hash<auto>> pages = ({"result": {"code": 10, "referrals": (other.getUri() + "/dc=other",)}},);
+        LdapClient ldap = getClient({"no-referrals": True});
+        server.answer(pages);
+        assertEq({"err": "LDAP-RESULT-ERROR", "code": 10}, SearchResultTest::search(ldap));
+        # followed by the library
+        ldap = getClient();
+        server.answer(pages);
+        other.answer(({"entries": ("cn=other",), "result": Success},));
+        assertEq({"found": ("cn=other",)}, SearchResultTest::search(ldap));
+    }
+
+    helperTest() {
+        LdapClientHelper helper(getClient());
+        list<hash<auto>> found = ({"entries": (Base,), "result": Success},);
+        list<hash<auto>> missing = ({"result": {"code": LDAP_NO_SUCH_OBJECT}},);
+        list<hash<auto>> refused = ({"result": NoAccess},);
+
+        server.answer(found);
+        assertTrue(helper.entryExists(Base));
+        server.answer(missing);
+        assertFalse(helper.entryExists(Base));
+        server.answer(refused);
+        assertThrows("LDAP-RESULT-ERROR", \helper.entryExists(), Base, "it is not known if the entry exists");
+
+        server.answer(found);
+        assertEq(Base, helper.getEntry(Base).dn);
+        server.answer(missing);
+        assertNothing(helper.getEntry(Base));
+        server.answer(refused);
+        assertThrows("LDAP-RESULT-ERROR", \helper.getEntry(), Base);
+
+        server.answer(refused);
+        assertThrows("LDAP-RESULT-ERROR", \helper.searchEntries(), {"base": Base, "filter": "(objectClass=*)"});
+
+        # the server has answered
+        server.answer(refused);
+        assertTrue(helper.ping());
+        server.answer(({"result": {"code": LDAP_BUSY}},));
+        assertTrue(helper.ping());
+        # a server that is shutting down
+        server.answer(({"result": {"code": LDAP_UNAVAILABLE}},));
+        assertFalse(helper.ping());
+    }
+
+    schemaTest() {
+        LdapClient ldap = getClient();
+        hash<auto> refused = {"result": NoAccess};
+        hash<auto> missing = {"result": {"code": LDAP_NO_SUCH_OBJECT}};
+        hash<auto> schema = {"entries": ("cn=Subschema",), "attribute": "objectClasses",
+            "value": "( 2.5.6.6 NAME 'person' SUP top STRUCTURAL MUST ( sn $ cn ) )", "result": Success};
+        hash<auto> root = {"entries": ("",), "attribute": "subschemaSubentry", "value": "cn=named", "result": Success};
+
+        # the server does not tell the name of the schema's entry
+        foreach hash<auto> answer in (refused, missing, {"result": Success}) {
+            server.answer((answer, schema));
+            LdapSchema s(ldap);
+            assertEq(("sn", "cn"), s.getObjectClass("person").must);
+            assertEq(("", "cn=Subschema"), server.getBases());
+        }
+        server.answer((root, schema));
+        assertEq("person", (new LdapSchema(ldap)).getObjectClass("person").name);
+        assertEq(("", "cn=named"), server.getBases());
+
+        # there is no entry with the usual name
+        server.answer((refused, missing));
+        assertNothing((new LdapSchema(ldap)).getObjectClass("person"));
+        # but the one that the server names must be there, and it must be given
+        code load = sub () { new LdapSchema(ldap); };
+        server.answer((root, missing));
+        assertThrows("LDAP-RESULT-ERROR", load);
+        server.answer((refused, refused));
+        assertThrows("LDAP-RESULT-ERROR", load);
+    }
+
+    poolTest() {
+        LdapConnectionPool pool(server.getUri(), {"binddn": "cn=dummy", "password": "dummy"},
+            {"min_connections": 1, "max_connections": 1, "health_check": True});
+        int connections = server.getConnections();
+        foreach hash<auto> result in (NoAccess, {"code": LDAP_BUSY}) {
+            server.answer(({"result": result},));
+            LdapClient conn = pool.get();
+            assertEq(connections, server.getConnections(), "no new connection is made");
+            pool.release(conn);
+        }
+        server.answer(({"result": {"code": LDAP_UNAVAILABLE}},));
+        LdapClient conn = pool.get();
+        assertEq(connections + 1, server.getConnections(), "the connection of a server that shuts down is replaced");
+        pool.release(conn);
+    }
+}
+
+#! An LDAP server for one search after the other: it reads the requests, and answers them as the test has said
+class FakeLdapServer {
+    private {
+        Socket listener();
+        int port;
+        Counter threads();
+        Mutex m();
+        bool stopped = False;
+        #! the answers to the next searches; any other search is answered with success and without entries
+        list<hash<auto>> answers = ();
+        #! the cookies in the paged results controls of the searches since the last call of answer()
+        list<string> cookies = ();
+        #! the search bases since then
+        list<string> bases = ();
+        int connections = 0;
+
+        # tags of BER (X.690) and of LDAP (RFC 4511)
+        const Integer = 0x02;
+        const OctetString = 0x04;
+        const Enumerated = 0x0a;
+        const Sequence = 0x30;
+        const SetOf = 0x31;
+        const BindRequest = 0x60;
+        const BindResponse = 0x61;
+        const SearchRequest = 0x63;
+        const SearchEntry = 0x64;
+        const SearchDone = 0x65;
+        const SearchReference = 0x73;
+        const Controls = 0xa0;
+        const Referral = 0xa3;
+    }
+
+    constructor() {
+        listener.bindINET("127.0.0.1", 0);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        threads.inc();
+        on_error threads.dec();
+        background run();
+    }
+
+    string getUri() {
+        return sprintf("ldap://127.0.0.1:%d", port);
+    }
+
+    #! Sets the answers to the next searches
+    answer(list<hash<auto>> answers) {
+        AutoLock al(m);
+        self.answers = answers;
+        cookies = ();
+        bases = ();
+    }
+
+    list<string> getBases() {
+        AutoLock al(m);
+        return bases;
+    }
+
+    list<string> getCookies() {
+        AutoLock al(m);
+        return cookies;
+    }
+
+    int getConnections() {
+        AutoLock al(m);
+        return connections;
+    }
+
+    #! Stops listening; a connection ends when its client closes it
+    stop() {
+        {
+            AutoLock al(m);
+            if (stopped) {
+                return;
+            }
+            stopped = True;
+        }
+        # accept() returns
+        Socket s();
+        s.connectINET("127.0.0.1", port);
+        threads.waitForZero();
+        listener.close();
+    }
+
+    private run() {
+        on_exit threads.dec();
+        while (True) {
+            Socket s = listener.accept();
+            {
+                AutoLock al(m);
+                if (stopped) {
+                    return;
+                }
+                ++connections;
+            }
+            background serve(s);
+        }
+    }
+
+    private serve(Socket s) {
+        try {
+            while (True) {
+                binary request = FakeLdapServer::read(s);
+                int pos = 0;
+                hash<auto> id = FakeLdapServer::next(request, \pos);
+                hash<auto> op = FakeLdapServer::next(request, \pos);
+                switch (op.tag) {
+                    case BindRequest:
+                        FakeLdapServer::send(s, id.value, FakeLdapServer::result(BindResponse, {"code": 0}));
+                        break;
+                    case SearchRequest:
+                        search(s, id.value, op.value,
+                            pos < request.size() ? FakeLdapServer::next(request, \pos).value : NOTHING);
+                        break;
+                    default:
+                        return;
+                }
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            # the client has closed the connection
+            if (ex.err !~ /^SOCKET-/) {
+                rethrow;
+            }
+        }
+    }
+
+    private search(Socket s, binary id, binary op, *binary controls) {
+        int pos = 0;
+        hash<auto> a = {"result": {"code": 0}};
+        {
+            AutoLock al(m);
+            bases += FakeLdapServer::next(op, \pos).value.toString("utf8");
+            if (controls) {
+                cookies += FakeLdapServer::getCookie(controls);
+            }
+            if (answers) {
+                a = shift answers;
+            }
+        }
+        foreach string dn in (a.entries) {
+            FakeLdapServer::send(s, id, FakeLdapServer::ber(SearchEntry, FakeLdapServer::str(dn)
+                + FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Sequence, FakeLdapServer::str(a.attribute ?? "cn")
+                    + FakeLdapServer::ber(SetOf, FakeLdapServer::str(a.value ?? "value"))))));
+        }
+        foreach string uri in (a.references) {
+            FakeLdapServer::send(s, id, FakeLdapServer::ber(SearchReference, FakeLdapServer::str(uri)));
+        }
+        *binary answer_controls;
+        if (exists a.cookie) {
+            answer_controls = FakeLdapServer::ber(Controls, FakeLdapServer::ber(Sequence,
+                FakeLdapServer::str(LDAP_CONTROL_PAGEDRESULTS) + FakeLdapServer::ber(OctetString,
+                    FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Integer, <00>)
+                        + FakeLdapServer::str(a.cookie)))));
+        }
+        FakeLdapServer::send(s, id, FakeLdapServer::result(SearchDone, a.result), answer_controls);
+    }
+
+    private static binary result(int tag, hash<auto> r) {
+        binary rv = FakeLdapServer::ber(Enumerated, FakeLdapServer::byte(r.code)) + FakeLdapServer::str(r.matched ?? "")
+            + FakeLdapServer::str(r.text ?? "");
+        if (r.referrals) {
+            rv += FakeLdapServer::ber(Referral, foldl $1 + $2, (map FakeLdapServer::str($1), r.referrals));
+        }
+        return FakeLdapServer::ber(tag, rv);
+    }
+
+    private static send(Socket s, binary id, binary op, *binary controls) {
+        s.send(FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Integer, id) + op + (controls ?? binary())));
+    }
+
+    #! Returns the cookie in the paged results control, which is the only one that a test sends
+    private static string getCookie(binary controls) {
+        int pos = 0;
+        binary control = FakeLdapServer::next(controls, \pos).value;
+        pos = 0;
+        hash<auto> part;
+        do {
+            part = FakeLdapServer::next(control, \pos);
+        } while (pos < control.size());
+        pos = 0;
+        binary value = FakeLdapServer::next(part.value, \pos).value;
+        pos = 0;
+        FakeLdapServer::next(value, \pos);
+        return FakeLdapServer::next(value, \pos).value.toString("utf8");
+    }
+
+    private static binary byte(int i) {
+        return parse_hex_string(sprintf("%02x", i));
+    }
+
+    private static binary str(string s) {
+        return FakeLdapServer::ber(OctetString, binary(s));
+    }
+
+    private static binary ber(int tag, binary value) {
+        int size = value.size();
+        return FakeLdapServer::byte(tag)
+            + (size < 0x80 ? FakeLdapServer::byte(size) : <82> + parse_hex_string(sprintf("%04x", size))) + value;
+    }
+
+    #! Reads one message, and returns what is in it
+    private static binary read(Socket s) {
+        s.recvBinary(1);
+        int size = s.recvu1();
+        if (size & 0x80) {
+            int bytes = size & 0x7f;
+            size = 0;
+            while (bytes--) {
+                size = (size << 8) + s.recvu1();
+            }
+        }
+        return s.recvBinary(size);
+    }
+
+    #! Returns the value at a position, and moves the position behind it
+    private static hash<auto> next(binary b, reference<int> pos) {
+        int tag = b[pos++];
+        int size = b[pos++];
+        if (size & 0x80) {
+            int bytes = size & 0x7f;
+            size = 0;
+            while (bytes--) {
+                size = (size << 8) + b[pos++];
+            }
+        }
+        on_exit pos += size;
+        return {"tag": tag, "value": size ? b.substr(pos, size) : binary()};
+    }
+}

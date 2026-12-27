@@ -137,6 +137,8 @@ QORE_BIN=$(which qore)
 su -c "${QORE_BIN} openldap.qtest -v" qore
 # no LDAP server is needed: loads the modules in a Program restricted like a Qorus interface
 su -c "${QORE_BIN} RestrictedProgramLoad.qtest -v" qore
+# no LDAP server is needed: a refused or incomplete search raises an exception (the test has its own small server)
+su -c "${QORE_BIN} SearchResult.qtest -v" qore
 # no LDAP server is needed: the module loads with any patch release of its OpenLDAP release series
 su -c "${QORE_BIN} LibraryVersion.qtest -v" qore
 su -c "${QORE_BIN} LibldapIsolation.qtest -v" qore
