@@ -4,7 +4,7 @@
 %modern
 
 %requires openldap
-%requires LdapCli
+%requires LdapCli >= 1.1
 %requires Util
 %requires qore >= 2.3
 
@@ -15,8 +15,8 @@ const AddOpts = CommonOpts + {
 };
 
 sub main() {
-    GetOpt g(AddOpts);
-    hash opts = g.parse3(\ARGV);
+    string script_name = get_script_name();
+    hash<auto> opts = parse_cli_opts(AddOpts, \ARGV, script_name);
 
     Util::TerminalColor color(!opts.nocolor);
 
@@ -28,12 +28,12 @@ sub main() {
 
     *string dn = shift ARGV;
     if (!dn) {
-        ldap_error(color, "missing dn to add");
+        ldap_usage_error(color, script_name, "missing dn to add");
     }
 
     string sep = opts.sep ?? ",";
     if (sep.length() > 1) {
-        ldap_error(color, "separator character can only be max 1 character long (value given: %y; size %d characters)", sep, sep.length());
+        ldap_usage_error(color, script_name, "separator character can only be max 1 character long (value given: %y; size %d characters)", sep, sep.length());
     }
 
     # get attribute hash
@@ -42,10 +42,10 @@ sub main() {
         string attrstr = shift ARGV;
         (*string key, auto val) = (attrstr =~ x/^([^=]+)=(.*)$/);
         if (!key) {
-            ldap_error(color, "attribute not in <key>=<value> format: '%s'", attrstr);
+            ldap_usage_error(color, script_name, "attribute not in <key>=<value> format: '%s'", attrstr);
         }
         if (attr{key}) {
-            ldap_error(color, "attribute '%s' specified twice", key);
+            ldap_usage_error(color, script_name, "attribute '%s' specified twice", key);
         }
         if (val && string(val).find(sep) != -1) {
             val = string(val).split(sep);
@@ -53,7 +53,7 @@ sub main() {
         attr{key} = val;
     }
     if (!attr) {
-        ldap_error(color, "missing attributes for '%s'", dn);
+        ldap_usage_error(color, script_name, "missing attributes for '%s'", dn);
     }
 
     process_bind_password(\opts);
@@ -76,10 +76,27 @@ sub main() {
 }
 
 sub usage(Util::TerminalColor color) {
-    printf("%s %s [options] <dn> <attr>=<value> [...]\n\n", color.bold("usage:"), get_script_name());
+    string name = get_script_name();
+    printf("%s %s [options] <dn> <attr>=<value> [...]\n\n", color.bold("usage:"), name);
+    printf("Adds a new entry to an LDAP directory. Multi-valued attributes can be\n");
+    printf("separated by ',' (or the character given to -s/--separator).\n\n");
     printf("%s\n", color.bold("Add Options:"));
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-s,--separator=ARG", 22)), sprintf("list separator char %s", color.dim("(default: ',')")));
     printf("\n");
     print_common_usage(color);
+    print_examples(color, (
+        {
+            "desc": "Add a user entry with multiple objectClass values",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D cn=admin,dc=example,dc=com -W \\\n"
+                "    uid=jdoe,ou=people,dc=example,dc=com objectClass=top,person,organizationalPerson,inetOrgPerson \\\n"
+                "    cn='Jane Doe' sn=Doe mail=jdoe@example.com", name),
+        },
+        {
+            "desc": "Use a custom separator when an attribute value contains a comma",
+            "cmd": sprintf("%s -H ldap://ldap.example.com -D cn=admin,dc=example,dc=com -W -s '|' \\\n"
+                "    cn=devs,ou=groups,dc=example,dc=com objectClass='top|groupOfNames' \\\n"
+                "    'member=uid=jdoe,ou=people,dc=example,dc=com'", name),
+        },
+    ));
     exit(0);
 }

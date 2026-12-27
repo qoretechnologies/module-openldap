@@ -4,7 +4,7 @@
 %modern
 
 %requires openldap
-%requires LdapCli
+%requires LdapCli >= 1.1
 %requires Util
 %requires qore >= 2.3
 
@@ -18,8 +18,8 @@ const PasswdOpts = CommonOpts + {
 };
 
 sub main() {
-    GetOpt g(PasswdOpts);
-    hash opts = g.parse3(\ARGV);
+    string script_name = get_script_name();
+    hash<auto> opts = parse_cli_opts(PasswdOpts, \ARGV, script_name);
 
     Util::TerminalColor color(!opts.nocolor);
 
@@ -31,7 +31,7 @@ sub main() {
 
     *string dn = shift ARGV;
     if (!dn) {
-        ldap_error(color, "missing dn of user to change password for");
+        ldap_usage_error(color, script_name, "missing dn of user to change password for");
     }
 
     process_bind_password(\opts);
@@ -55,10 +55,10 @@ sub main() {
     }
 
     if (!opts.oldpwd) {
-        ldap_error(color, "missing old password (use -a or -A)");
+        ldap_usage_error(color, script_name, "missing old password (use -a or -A)");
     }
     if (!opts.newpwd) {
-        ldap_error(color, "missing new password (use -s or -S)");
+        ldap_usage_error(color, script_name, "missing new password (use -s or -S)");
     }
 
     string uri = get_uri(opts);
@@ -79,7 +79,10 @@ sub main() {
 }
 
 sub usage(Util::TerminalColor color) {
-    printf("%s %s [options] <dn>\n\n", color.bold("usage:"), get_script_name());
+    string name = get_script_name();
+    printf("%s %s [options] <dn>\n\n", color.bold("usage:"), name);
+    printf("Changes an LDAP user's password using the Password Modify extended operation\n");
+    printf("(RFC 3062). Specify the user's full distinguished name (DN) as <dn>.\n\n");
     printf("%s\n", color.bold("Password Change Options:"));
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-a,--old=ARG", 22)), "old password");
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-A,--prompt-old", 22)), "prompt for old password");
@@ -87,5 +90,22 @@ sub usage(Util::TerminalColor color) {
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-S,--prompt-new", 22)), "prompt for new password");
     printf("\n");
     print_common_usage(color);
+    print_examples(color, (
+        {
+            "desc": "Change your own password interactively over LDAPS (recommended)",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D uid=jdoe,ou=people,dc=example,dc=com -W -A -S \\\n"
+                "    uid=jdoe,ou=people,dc=example,dc=com", name),
+        },
+        {
+            "desc": "Change a user's password while bound as an administrator (old password is still required)",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D 'cn=Directory Manager' -W -A -S \\\n"
+                "    uid=jdoe,ou=people,dc=example,dc=com", name),
+        },
+        {
+            "desc": "Change a password non-interactively using StartTLS",
+            "cmd": sprintf("%s -H ldap://ldap.example.com -Z -D cn=admin,dc=example,dc=com -w secret \\\n"
+                "    -a oldpass -s newpass uid=jdoe,ou=people,dc=example,dc=com", name),
+        },
+    ));
     exit(0);
 }

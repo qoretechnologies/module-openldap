@@ -44,6 +44,7 @@ class SearchResultTest inherits QUnit::Test {
         addTestCase("LdapClientHelper", \helperTest());
         addTestCase("LdapSchema", \schemaTest());
         addTestCase("LdapConnectionPool keeps a connection whose check is refused", \poolTest());
+        addTestCase("diagnostic text trailing newlines are stripped", \diagnosticTextTrimTest());
         set_return_value(main());
     }
 
@@ -258,6 +259,86 @@ class SearchResultTest inherits QUnit::Test {
         assertEq(connections + 1, server.getConnections(), "the connection of a server that shuts down is replaced");
         pool.release(conn);
     }
+
+    diagnosticTextTrimTest() {
+        LdapClient ldap = getClient();
+
+        # 389ds returns diagnosticMessage with a trailing newline on ldap_passwd() errors
+        server.answer(({"result": {"code": LDAP_NO_SUCH_OBJECT, "text": "No such Entry exists.\n"}},));
+        try {
+            ldap.passwd("uid=nobody", "old", "new");
+            fail("passwd should have failed");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(("LDAP-RESULT-ERROR", LDAP_NO_SUCH_OBJECT), (ex.err, ex.arg));
+            assertRegex(": No such object: No such Entry exists\\.$", ex.desc);
+            assertFalse(ex.desc =~ /[\r\n]$/, "no trailing newline in exception description");
+        }
+
+        # CRLF and trailing spaces with a matched DN should not break the line before (matched: ...)
+        server.answer(({"result": {"code": Refused, "text": "denied  \r\n", "matched": "dc=known"}},));
+        try {
+            ldap.search({"base": Base, "filter": "(objectClass=*)"});
+            fail("search should have failed");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(("LDAP-RESULT-ERROR", Refused), (ex.err, ex.arg));
+            assertRegex(": denied \\(matched: 'dc=known'\\)$", ex.desc);
+            assertFalse(ex.desc =~ /[\r\n]/, "no embedded or trailing newline in exception description");
+        }
+
+        # whitespace-only diagnosticMessage should not leave a dangling ": "
+        server.answer(({"result": {"code": LDAP_NO_SUCH_OBJECT, "text": " \r\n"}},));
+        try {
+            ldap.search({"base": Base, "filter": "(objectClass=*)"});
+            fail("search should have failed");
+        } catch (hash<ExceptionInfo> ex) {
+            assertEq(("LDAP-RESULT-ERROR", LDAP_NO_SUCH_OBJECT), (ex.err, ex.arg));
+            assertRegex(": No such object$", ex.desc);
+        }
+
+        # verify qldappasswd CLI emits exactly one trailing newline (no blank line)
+        # first answer is for LdapClient::constructor()'s RootDSE probe; second is for ldap_passwd()
+        server.answer(({"result": Success},
+            {"result": {"code": LDAP_NO_SUCH_OBJECT, "text": "No such Entry exists.\n"}}));
+        string qore_bin = ENV.QORE_BIN ?? ENV.QORE_BINARY ?? QORE_ARGV[0] ?? "qore";
+        string repo_qlib = get_script_dir() + "/../qlib";
+        string mod_env = sprintf("QORE_MODULE_DIR=%y",
+            repo_qlib + (ENV.QORE_MODULE_DIR ? ":" + ENV.QORE_MODULE_DIR : ""));
+        string script = get_script_dir() + "/../bin/qldappasswd";
+        string cmd = sprintf("%s %s %s -C -H %s -D cn=dummy -w dummy -a old -s new uid=nobody 2>&1",
+            mod_env, qore_bin, script, server.getUri());
+        int rc;
+        string out = backquote(cmd, \rc);
+        assertEq(1, rc, "qldappasswd exits with status 1 on LDAP error");
+        assertRegex("^ERROR: LDAP-RESULT-ERROR:.*: No such object: No such Entry exists\\.\n$", out);
+        assertFalse(out =~ /\n\n$/, "qldappasswd does not emit an extra newline");
+
+        # verify every CLI tool prints examples in --help and friendly usage errors with the tool's own name
+        foreach string tool in ("qldapsearch", "qldapadd", "qldapmodify", "qldapdelete", "qldappasswd",
+                "qldapcompare", "qldapwhoami") {
+            string tool_path = get_script_dir() + "/../bin/" + tool;
+            string help = backquote(sprintf("%s %s %s -C --help 2>&1", mod_env, qore_bin, tool_path), \rc);
+            assertEq(0, rc, tool + " --help exits 0");
+            assertRegex("Examples:", help, tool + " --help includes Examples");
+
+            string bad = backquote(sprintf("%s %s %s -vC --no-such-option 2>&1", mod_env, qore_bin, tool_path), \rc);
+            assertEq(1, rc, tool + " exits 1 on unknown option");
+            assertRegex("^ERROR: ", bad, tool + " reports clean uncolored ERROR on unknown option with -vC");
+            assertRegex(sprintf("Try '%s --help' for usage and examples\\.\n$", tool), bad,
+                tool + " prints its own name in --help hint");
+            assertFalse(bad =~ /unhandled QORE System exception/,
+                tool + " does not dump raw stack trace on unknown option");
+        }
+
+        # verify value "0" is accepted by qldapcompare and qldapmodify (not rejected as missing)
+        foreach string tool in ("qldapcompare", "qldapmodify") {
+            string tool_path = get_script_dir() + "/../bin/" + tool;
+            string zero_out = backquote(sprintf("%s %s %s -C -H ldap://127.0.0.1:1 cn=test,dc=example,dc=com "
+                "uidNumber 0 2>&1", mod_env, qore_bin, tool_path), \rc);
+            assertEq(1, rc, tool + " with value '0' fails on unreachable server");
+            assertRegex("LDAP-ERROR:", zero_out, tool + " accepts value '0' and reaches LDAP connect");
+            assertFalse(zero_out =~ /missing.*value/, tool + " does not treat value '0' as missing");
+        }
+    }
 }
 
 #! An LDAP server for one search after the other: it reads the requests, and answers them as the test has said
@@ -288,6 +369,8 @@ class FakeLdapServer {
         const SearchEntry = 0x64;
         const SearchDone = 0x65;
         const SearchReference = 0x73;
+        const ExtendedRequest = 0x77;
+        const ExtendedResponse = 0x78;
         const Controls = 0xa0;
         const Referral = 0xa3;
     }
@@ -374,6 +457,9 @@ class FakeLdapServer {
                         search(s, id.value, op.value,
                             pos < request.size() ? FakeLdapServer::next(request, \pos).value : NOTHING);
                         break;
+                    case ExtendedRequest:
+                        extendedOp(s, id.value);
+                        break;
                     default:
                         return;
                 }
@@ -415,6 +501,17 @@ class FakeLdapServer {
                         + FakeLdapServer::str(a.cookie)))));
         }
         FakeLdapServer::send(s, id, FakeLdapServer::result(SearchDone, a.result), answer_controls);
+    }
+
+    private extendedOp(Socket s, binary id) {
+        hash<auto> a = {"result": {"code": 0}};
+        {
+            AutoLock al(m);
+            if (answers) {
+                a = shift answers;
+            }
+        }
+        FakeLdapServer::send(s, id, FakeLdapServer::result(ExtendedResponse, a.result));
     }
 
     private static binary result(int tag, hash<auto> r) {

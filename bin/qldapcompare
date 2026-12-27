@@ -4,15 +4,15 @@
 %modern
 
 %requires openldap
-%requires LdapCli
+%requires LdapCli >= 1.1
 %requires Util
 %requires qore >= 2.3
 
 main();
 
 sub main() {
-    GetOpt g(CommonOpts);
-    hash opts = g.parse3(\ARGV);
+    string script_name = get_script_name();
+    hash<auto> opts = parse_cli_opts(CommonOpts, \ARGV, script_name);
 
     Util::TerminalColor color(!opts.nocolor);
 
@@ -24,17 +24,17 @@ sub main() {
 
     *string dn = shift ARGV;
     if (!dn) {
-        ldap_error(color, "missing dn for comparison");
+        ldap_usage_error(color, script_name, "missing dn for comparison");
     }
 
     *string attr = shift ARGV;
-    if (!attr) {
-        ldap_error(color, "missing attribute name for comparison");
+    if (!exists attr || attr.empty()) {
+        ldap_usage_error(color, script_name, "missing attribute name for comparison");
     }
 
     *string value = shift ARGV;
-    if (!value) {
-        ldap_error(color, "missing value for comparison");
+    if (!exists value || value.empty()) {
+        ldap_usage_error(color, script_name, "missing value for comparison");
     }
 
     process_bind_password(\opts);
@@ -62,9 +62,22 @@ sub main() {
 }
 
 sub usage(Util::TerminalColor color) {
-    printf("%s %s [options] <dn> <attribute> <value>\n\n", color.bold("usage:"), get_script_name());
+    string name = get_script_name();
+    printf("%s %s [options] <dn> <attribute> <value>\n\n", color.bold("usage:"), name);
     printf("Compares an attribute value in an LDAP entry.\n");
-    printf("Exit code 0 = match, 1 = no match.\n\n");
+    printf("Exit code 0 = match, 1 = no match or error.\n\n");
     print_common_usage(color);
+    print_examples(color, (
+        {
+            "desc": "Check whether a user is a member of a group",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D cn=admin,dc=example,dc=com -W \\\n"
+                "    cn=devs,ou=groups,dc=example,dc=com member uid=jdoe,ou=people,dc=example,dc=com", name),
+        },
+        {
+            "desc": "Test an attribute value in a shell script",
+            "cmd": sprintf("if %s -C -H ldap://ldap.example.com uid=jdoe,ou=people,dc=example,dc=com \\\n"
+                "    mail jdoe@example.com >/dev/null; then echo matched; fi", name),
+        },
+    ));
     exit(0);
 }

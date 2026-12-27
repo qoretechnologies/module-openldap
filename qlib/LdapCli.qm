@@ -25,7 +25,7 @@
 %modern
 
 module LdapCli {
-    version = "1.0";
+    version = "1.1";
     desc = "Shared utilities for qldap* CLI tools";
     author = "David Nichols <david@qore.org>";
     url = "https://qore.org";
@@ -47,6 +47,10 @@ module LdapCli {
 */
 
 /** @page ldapclireleasenotes LdapCli Release Notes
+
+    @section ldapcliv11 LdapCli Module Version 1.1
+    - added \c parse_cli_opts(), \c ldap_usage_error(), and \c print_examples()
+    - stripped trailing newlines in \c ldap_error()
 
     @section ldapcliv10 LdapCli Module Version 1.0
     - initial release
@@ -76,11 +80,55 @@ public const CommonOpts = {
 #! Keys to pass through to LdapClient constructor
 public const LdapOptionKeys = ("binddn", "password", "timeout", "protocol", "no-referrals", "starttls");
 
+#! Parse command-line options, printing a friendly error with a --help hint on failure
+public hash<auto> sub parse_cli_opts(hash<auto> opt_spec, reference<list<string>> args, string script_name) {
+    bool nocolor = False;
+    foreach string a in (args) {
+        if (a == "--") {
+            break;
+        }
+        if (a == "--no-color" || a =~ /^-[rvZihWLcxAS]*C/) {
+            nocolor = True;
+            break;
+        }
+    }
+    GetOpt g(opt_spec);
+    try {
+        return g.parse2(\args);
+    } catch (hash<ExceptionInfo> ex) {
+        Util::TerminalColor color(!nocolor);
+        ldap_usage_error(color, script_name, "%s", ex.desc);
+    }
+}
+
 #! Print an error message and exit
 public sub ldap_error(Util::TerminalColor color, string fmt) {
-    string msg = vsprintf(fmt, argv);
+    string msg = rtrim(vsprintf(fmt, argv), "\r\n");
     stderr.printf("%s %s\n", color.error("ERROR:"), msg);
     exit(1);
+}
+
+#! Print a CLI usage error message with a --help hint and exit
+public sub ldap_usage_error(Util::TerminalColor color, string script_name, string fmt) {
+    string msg = rtrim(vsprintf(fmt, argv), "\r\n");
+    stderr.printf("%s %s\n", color.error("ERROR:"), msg);
+    stderr.printf("%s\n", color.dim(sprintf("Try '%s --help' for usage and examples.", script_name)));
+    exit(1);
+}
+
+#! Print a formatted Examples section for --help output
+/** @param color terminal color helper
+    @param examples list of hashes with \c desc (short description) and \c cmd (example command) keys
+*/
+public sub print_examples(Util::TerminalColor color, list<hash<auto>> examples) {
+    if (examples.empty()) {
+        return;
+    }
+    printf("\n%s\n", color.bold("Examples:"));
+    foreach hash<auto> ex in (examples) {
+        printf("  %s\n", color.dim("# " + ex.desc));
+        printf("  %s\n", ex.cmd);
+    }
 }
 
 #! Print a success message

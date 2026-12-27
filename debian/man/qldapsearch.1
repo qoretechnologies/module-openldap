@@ -1,38 +1,133 @@
-.TH QLDAPSEARCH 1 "2026-09-29" "Qore OpenLDAP 2.0" "User Commands"
+.TH QLDAPSEARCH 1 "2026-12-27" "Qore OpenLDAP 2.0.1" "User Commands"
 .SH NAME
 qldapsearch \- search an LDAP directory
 .SH SYNOPSIS
 .B qldapsearch
 .RI [ options ]
+.RI [ filter
+.RI [ attr\ ... ]]
 .SH DESCRIPTION
-This command uses Qore's OpenLDAP bindings to search an LDAP directory.
-Use --help for command-specific arguments and examples.
+.B qldapsearch
+searches an LDAP directory using Qore's OpenLDAP bindings and prints matching
+entries in a colored human-readable format or LDIF.
+.PP
+If
+.I filter
+is omitted, it defaults to
+.BR (objectClass=*) .
+If no
+.I attr
+names are given, all user attributes are returned.
+.SH SEARCH OPTIONS
+.TP
+.BR \-b , " \-\-basedn=" \fIDN\fR
+Base distinguished name for the search.
+.TP
+.BR \-s , " \-\-scope=" \fISCOPE\fR
+Search scope:
+.BR base ,
+.BR one ,
+.BR sub ,
+or
+.BR children .
+.TP
+.BR \-L , " \-\-ldif"
+Output entries in standard LDIF format (without terminal colors).
+.TP
+.BR \-p , " \-\-page-size=" \fIN\fR
+Use paged results (RFC 2696) with page size
+.IR N .
+.TP
+.BR \-c , " \-\-count"
+Print only the number of matching entries.
 .SH COMMON OPTIONS
 .TP
-.BR -H , --uri=URI
-LDAP server URI; defaults to ldap://localhost:389.
-.TP
-.BR -D , --binddn=DN
+.BR \-D , " \-\-binddn=" \fIDN\fR
 Distinguished name for simple authentication.
 .TP
-.BR -W , --prompt-bind
-Read the bind password without echoing it.
+.BR \-H , " \-\-uri=" \fIURI\fR
+LDAP server URI; defaults to
+.BR ldap://localhost:389 .
 .TP
-.BR -w , --passwd=PASSWORD
-Specify a bind password. Prefer the prompt to keep passwords out of process arguments.
+.BR \-l , " \-\-timeout=" \fIMS\fR
+Operation timeout in milliseconds (default: 60000).
 .TP
-.BR -Z , --starttls
-Negotiate TLS before authenticating.
+.BR \-P , " \-\-protocol=" \fIVERSION\fR
+LDAP protocol version (default: 3).
 .TP
-.BR -v , --verbose
-Show operation details. Bind passwords are redacted from search options.
+.BR \-r , " \-\-no-referrals"
+Do not chase LDAP referrals.
 .TP
-.BR -C , --no-color
-Disable terminal colors.
+.BR \-v , " \-\-verbose"
+Show connection details. Bind passwords are redacted from verbose output.
 .TP
-.BR -h , --help
-Display complete usage information.
+.BR \-w , " \-\-passwd=" \fIPASSWORD\fR
+Specify the bind password on the command line.
+Prefer
+.B \-W
+to keep passwords out of process arguments.
+.TP
+.BR \-W , " \-\-prompt-bind"
+Prompt interactively for the bind password without echoing it.
+.TP
+.BR \-Z , " \-\-starttls"
+Negotiate TLS via StartTLS before authenticating.
+.TP
+.BR \-C , " \-\-no-color"
+Disable colored terminal output.
+.TP
+.BR \-i , " \-\-info"
+Show OpenLDAP library version and extension info and exit.
+.TP
+.BR \-h , " \-\-help"
+Display usage information and examples and exit.
+.SH EXIT STATUS
+.TP
+.B 0
+The search completed successfully.
+.TP
+.B 1
+A command-line, connection, or LDAP error occurred.
+.SH EXAMPLES
+Search for a user by uid and return only
+.B cn
+and
+.BR mail :
+.PP
+.nf
+.RS
+qldapsearch \-H ldaps://ldap.example.com \\
+    \-D cn=admin,dc=example,dc=com \-W \\
+    \-b ou=people,dc=example,dc=com '(uid=jdoe)' cn mail
+.RE
+.fi
+.PP
+Export all person entries in LDIF format:
+.PP
+.nf
+.RS
+qldapsearch \-H ldap://ldap.example.com \\
+    \-b dc=example,dc=com \-L '(objectClass=person)'
+.RE
+.fi
+.PP
+Count all entries in a subtree using paged results:
+.PP
+.nf
+.RS
+qldapsearch \-H ldaps://ldap.example.com \\
+    \-b dc=example,dc=com \-p 200 \-c '(objectClass=*)'
+.RE
+.fi
 .SH SEE ALSO
+.BR qldapadd (1),
+.BR qldapmodify (1),
+.BR qldapdelete (1),
+.BR qldappasswd (1),
+.BR qldapcompare (1),
+.BR qldapwhoami (1),
 .BR ldapsearch (1),
 .BR qore (1)
-The API reference is supplied by qore-openldap-module-doc.
+.PP
+The Qore OpenLDAP API reference is supplied by
+.BR qore-openldap-module-doc .

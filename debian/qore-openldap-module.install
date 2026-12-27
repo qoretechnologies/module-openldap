@@ -1,4 +1,5 @@
 usr/bin/qldap*
+usr/share/man/man1/qldap*.1
 usr/lib/*/qore-modules/openldap-api-*.qmod
 usr/lib/*/qore-modules/LdapHelper.qmod
 usr/share/qore-modules/LdapHelper.qm

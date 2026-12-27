@@ -4,15 +4,15 @@
 %modern
 
 %requires openldap
-%requires LdapCli
+%requires LdapCli >= 1.1
 %requires Util
 %requires qore >= 2.3
 
 main();
 
 sub main() {
-    GetOpt g(CommonOpts);
-    hash opts = g.parse3(\ARGV);
+    string script_name = get_script_name();
+    hash<auto> opts = parse_cli_opts(CommonOpts, \ARGV, script_name);
 
     Util::TerminalColor color(!opts.nocolor);
 
@@ -43,9 +43,20 @@ sub main() {
 }
 
 sub usage(Util::TerminalColor color) {
-    printf("%s %s [options]\n\n", color.bold("usage:"), get_script_name());
+    string name = get_script_name();
+    printf("%s %s [options]\n\n", color.bold("usage:"), name);
     printf("Performs a Who Am I? extended operation (RFC 4532) and prints the\n");
     printf("authorization identity of the current connection.\n\n");
     print_common_usage(color);
+    print_examples(color, (
+        {
+            "desc": "Verify credentials and show the bound identity over LDAPS",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D uid=jdoe,ou=people,dc=example,dc=com -W", name),
+        },
+        {
+            "desc": "Check an anonymous connection using StartTLS",
+            "cmd": sprintf("%s -H ldap://ldap.example.com -Z", name),
+        },
+    ));
     exit(0);
 }

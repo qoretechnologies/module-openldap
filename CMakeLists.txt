@@ -17,6 +17,7 @@ if (POLICY CMP0074)
 endif()
 
 include(CheckCXXCompilerFlag)
+include(GNUInstallDirs)
 
 set(CMAKE_MODULE_PATH ${CMAKE_SOURCE_DIR}/cmake)
 find_package(Qore 2.3 REQUIRED)
@@ -217,6 +218,18 @@ install(PROGRAMS
     bin/qldapsearch
     bin/qldapwhoami
     DESTINATION bin
+)
+
+# Install man pages for CLI tools
+install(FILES
+    debian/man/qldapadd.1
+    debian/man/qldapcompare.1
+    debian/man/qldapdelete.1
+    debian/man/qldapmodify.1
+    debian/man/qldappasswd.1
+    debian/man/qldapsearch.1
+    debian/man/qldapwhoami.1
+    DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
 )
 
 qore_dist("${PROJECT_VERSION}")

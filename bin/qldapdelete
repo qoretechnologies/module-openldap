@@ -4,15 +4,15 @@
 %modern
 
 %requires openldap
-%requires LdapCli
+%requires LdapCli >= 1.1
 %requires Util
 %requires qore >= 2.3
 
 main();
 
 sub main() {
-    GetOpt g(CommonOpts);
-    hash opts = g.parse3(\ARGV);
+    string script_name = get_script_name();
+    hash<auto> opts = parse_cli_opts(CommonOpts, \ARGV, script_name);
 
     Util::TerminalColor color(!opts.nocolor);
 
@@ -24,7 +24,7 @@ sub main() {
 
     *string dn = shift ARGV;
     if (!dn) {
-        ldap_error(color, "missing dn to delete");
+        ldap_usage_error(color, script_name, "missing dn to delete");
     }
 
     process_bind_password(\opts);
@@ -46,7 +46,21 @@ sub main() {
 }
 
 sub usage(Util::TerminalColor color) {
-    printf("%s %s [options] <dn>\n\n", color.bold("usage:"), get_script_name());
+    string name = get_script_name();
+    printf("%s %s [options] <dn>\n\n", color.bold("usage:"), name);
+    printf("Deletes an entry from an LDAP directory.\n\n");
     print_common_usage(color);
+    print_examples(color, (
+        {
+            "desc": "Delete a user entry over LDAPS with an interactive password prompt",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D cn=admin,dc=example,dc=com -W \\\n"
+                "    uid=jdoe,ou=people,dc=example,dc=com", name),
+        },
+        {
+            "desc": "Delete an entry using StartTLS",
+            "cmd": sprintf("%s -H ldap://ldap.example.com -Z -D cn=admin,dc=example,dc=com -W \\\n"
+                "    uid=jdoe,ou=people,dc=example,dc=com", name),
+        },
+    ));
     exit(0);
 }
