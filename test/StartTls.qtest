@@ -467,12 +467,7 @@ class StartTlsTest inherits QUnit::Test {
         assertError("LDAP-ERROR", "referral to " + other.getUri() + ": ", sub () { checkModify(ldap); }, "none");
     }
 
-    sandboxTest() {
-        # LDAP connections are refused where the network is restricted, also to an address that is allowed
-        SandboxManager sm();
-        sm.setNetworkDefaultPolicy(False);
-        sm.addNetworkAllowedIPRange("127.0.0.1/32");
-        sm.addNetworkAllowedPort(server.getPort());
+    private Program getSandboxed(SandboxManager sm) {
         Program p(PO_NEW_STYLE);
         p.setSandboxManager(sm);
         p.parse("%requires openldap
@@ -480,12 +475,36 @@ class StartTlsTest inherits QUnit::Test {
                 LdapClient ldap(uri, opts);
                 return ldap.search(search);
             }", "sandbox");
+        return p;
+    }
+
+    sandboxTest() {
+        # LDAP connections are refused where the network is restricted, also to an address that is allowed
+        SandboxManager sm();
+        sm.setNetworkDefaultPolicy(False);
+        sm.addNetworkAllowedIPRange("127.0.0.1/32");
+        sm.addNetworkAllowedPort(server.getPort());
+        Program p = getSandboxed(sm);
         foreach bool tls in (True, False) {
             startReferrals((other.getUri() + "/dc=other",));
             assertError("NETWORK-ACCESS-DENIED", "LdapClient::constructor\\(\\): ", sub () {
                 p.callFunction("search", server.getUri(), Login + {"starttls": tls}, AnySearch);
             }, "starttls: " + tls);
             assertEq((), server.getRequests());
+            assertEq((), other.getRequests());
+        }
+
+        # the policy can change after the check at the start of a search: the connection for the referral is checked too
+        foreach bool tls in (True, False) {
+            sm = new SandboxManager();
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+            p = getSandboxed(sm);
+            startReferrals((other.getUri() + "/dc=other",), NOTHING,
+                {"before_references": sub () { sm.setNetworkDefaultPolicy(False); }});
+            assertError("NETWORK-ACCESS-DENIED", "cannot follow the referral to " + other.getUri(), sub () {
+                p.callFunction("search", server.getUri(), Login + {"starttls": tls}, AnySearch);
+            }, "changed, starttls: " + tls);
             assertEq((), other.getRequests());
         }
     }
@@ -561,6 +580,7 @@ class TlsServer {
         - \c ldaps: connections use TLS from the start
         - \c references: the URLs that searches are answered with, after an entry, as one reference each, and changes
           as one referral
+        - \c before_references: called before the references are sent
         - \c answer: the answer to STARTTLS
         - \c pieces: the answer is sent byte by byte
     */
@@ -712,6 +732,9 @@ class TlsServer {
                     s.send(TlsServer::ber(0x30, id + TlsServer::ber(0x64, TlsServer::str("cn=entry")
                         + TlsServer::ber(0x30, TlsServer::ber(0x30, TlsServer::str("cn")
                             + TlsServer::ber(0x31, TlsServer::str("value")))))));
+                    if (h.before_references) {
+                        h.before_references();
+                    }
                     foreach string uri in (references) {
                         s.send(TlsServer::ber(0x30, id + TlsServer::ber(0x73, TlsServer::str(uri))));
                     }
