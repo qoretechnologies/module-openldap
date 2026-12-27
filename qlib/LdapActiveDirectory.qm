@@ -25,7 +25,7 @@
 %modern
 
 module LdapActiveDirectory {
-    version = "1.0";
+    version = "1.0.1";
     desc = "Active Directory compatibility helpers for OpenLDAP module";
     author = "David Nichols <david@qore.org>";
     url = "https://qore.org";
@@ -49,6 +49,10 @@ module LdapActiveDirectory {
 */
 
 /** @page ldapactivedirectoryreleasenotes LdapActiveDirectory Release Notes
+
+    @section ldapactivedirectoryv101 LdapActiveDirectory Module Version 1.0.1
+    - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval; before,
+      it returned an empty list. It raises an exception if a range is missing; before, it returned the values up to it
 
     @section ldapactivedirectoryv10 LdapActiveDirectory Module Version 1.0
     - initial release
@@ -110,66 +114,64 @@ public class ActiveDirectoryClient inherits LdapClientHelper {
         @return list of all attribute values
 
         Active Directory limits multi-valued attributes to 1500 values per
-        response. This method handles the range retrieval protocol automatically.
+        response. This method handles the range retrieval protocol automatically.  It also works with servers that
+        do not have it: all values are read with a second search then.
 
         @throw LDAP-RESULT-ERROR the server refused the search, or the entry does not exist
+        @throw LDAP-AD-ERROR the server did not return the next range of the values
     */
     list<auto> getRangedAttribute(string dn, string attrName, *timeout timeout) {
         list<auto> allValues = ();
         int low = 0;
 
         while (True) {
-            string rangeAttr = sprintf("%s;range=%d-*", attrName, low);
-            hash<auto> result = getClient().search({
-                "base": dn,
-                "scope": LDAP_SCOPE_BASE,
-                "filter": "(objectClass=*)",
-                "attributes": rangeAttr,
-            }, timeout);
-
-            # find the entry
-            bool found = False;
-            foreach string entry_dn in (keys result) {
-                hash<auto> attrs = result{entry_dn};
-                # find the range attribute in the response
-                foreach string key in (keys attrs) {
-                    string range_pattern = "^" + attrName + ";range=";
-                    if (regex(key, range_pattern, RE_Caseless)) {
-                        auto vals = attrs{key};
-                        if (vals.typeCode() == NT_LIST) {
-                            allValues += vals;
-                        } else if (exists vals) {
-                            allValues += vals;
-                        }
-                        found = True;
-
-                        # check if this is the last page (ends with *)
-                        if (key =~ /-\*$/) {
-                            return allValues;
-                        }
-
-                        # parse the high end of the range
-                        auto range_match = regex_extract(key, ";range=\\d+-(\\d+)");
-                        if (exists range_match) {
-                            low = int(range_match[0]) + 1;
-                        } else {
-                            return allValues;
-                        }
-                        break;
+            hash<auto> attrs = readAttribute(dn, sprintf("%s;range=%d-*", attrName, low), timeout);
+            *string key = ActiveDirectoryClient::getRangedName(attrs);
+            if (!key) {
+                if (low) {
+                    throw "LDAP-AD-ERROR", sprintf("the server returned no values from %d of attribute %y of %y; the "
+                        "attribute may have been changed in the meantime", low, attrName, dn);
+                }
+                # a server without ranges does not know an attribute with this option, and returns the entry without it
+                attrs = readAttribute(dn, attrName, timeout);
+                key = ActiveDirectoryClient::getRangedName(attrs);
+                if (!key) {
+                    # all attributes in the answer are the one asked for or its subtypes (RFC 4511 4.5.1.8)
+                    LdapEntry entry(dn, attrs);
+                    foreach string name in (keys attrs) {
+                        allValues += entry.getAttributeList(name);
                     }
-                }
-                if (found) {
-                    break;
+                    return allValues;
                 }
             }
 
-            if (!found) {
-                # attribute not found or no range response; try without range
-                break;
+            auto range = regex_extract(key, ";range=(\\d+)-(\\d+|\\*)$", RE_Caseless);
+            if (!range || int(range[0]) != low || (range[1] != "*" && int(range[1]) < low)) {
+                throw "LDAP-AD-ERROR", sprintf("the server returned %y instead of the values from %d of "
+                    "attribute %y of %y", key, low, attrName, dn);
             }
+            allValues += attrs{key} ?? ();
+            if (range[1] == "*") {
+                return allValues;
+            }
+            low = int(range[1]) + 1;
         }
+    }
 
-        return allValues;
+    #! Returns the attributes of the entry in the answer to a search for one attribute
+    private hash<auto> readAttribute(string dn, string attr, *timeout timeout) {
+        hash<auto> result = getClient().search({
+            "base": dn,
+            "scope": LDAP_SCOPE_BASE,
+            "filter": "(objectClass=*)",
+            "attributes": attr,
+        }, timeout);
+        return result.firstValue() ?? {};
+    }
+
+    #! Returns the name with a range option, if any; Active Directory also returns the plain name without values
+    private static *string getRangedName(hash<auto> attrs) {
+        return (select keys attrs, $1 =~ /;range=/i)[0];
     }
 
     #! Decodes an Active Directory objectGUID binary value to string format

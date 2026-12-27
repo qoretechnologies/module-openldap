@@ -164,7 +164,7 @@ ActiveDirectoryClient ad("ldap://dc.example.com:389", {
 # Automatic paged search (handles AD's 1000-entry limit)
 hash<auto> results = ad.searchPaged({"base": "dc=example,dc=com", "filter": "(objectClass=user)"});
 
-# Range retrieval for large groups
+# Range retrieval for large groups; also works with servers that do not have it
 list<auto> members = ad.getRangedAttribute("cn=LargeGroup,dc=example,dc=com", "member");
 
 # Decode binary Active Directory attributes

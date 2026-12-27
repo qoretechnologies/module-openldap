@@ -12,6 +12,7 @@
 %requires openldap
 %requires LdapHelper
 %requires LdapConnectionPool
+%requires LdapActiveDirectory
 
 %exec-class SearchResultTest
 
@@ -43,6 +44,7 @@ class SearchResultTest inherits QUnit::Test {
         addTestCase("a referral as the answer", \referralTest());
         addTestCase("LdapClientHelper", \helperTest());
         addTestCase("LdapSchema", \schemaTest());
+        addTestCase("ActiveDirectoryClient::getRangedAttribute()", \rangeTest());
         addTestCase("LdapConnectionPool keeps a connection whose check is refused", \poolTest());
         addTestCase("diagnostic text trailing newlines are stripped", \diagnosticTextTrimTest());
         set_return_value(main());
@@ -244,6 +246,52 @@ class SearchResultTest inherits QUnit::Test {
         assertThrows("LDAP-RESULT-ERROR", load);
     }
 
+    rangeTest() {
+        ActiveDirectoryClient ad(getClient());
+        code page = hash<auto> sub (*string name, *softlist<string> values) {
+            return {"entries": (Base,), "attributes": name ? {name: values} : {}, "result": Success};
+        };
+        code get = list<auto> sub (list<hash<auto>> answers, string name = "member") {
+            server.answer(answers);
+            return ad.getRangedAttribute(Base, name);
+        };
+
+        # Active Directory: also returns the name without the range
+        assertEq(("a", "b", "c", "d", "e"), get((
+            page("member;range=0-1", ("a", "b")) + {"attributes": {"member": (), "member;range=0-1": ("a", "b")}},
+            page("member;range=2-3", ("c", "d")), page("member;range=4-*", "e"))));
+        assertEq((("member;range=0-*",), ("member;range=2-*",), ("member;range=4-*",)), server.getAttributes());
+        assertEq(("a",), get((page("member;range=0-*", "a"),)));
+        assertEq(("a",), get((page("member;Range=0-*", "a"),), "MEMBER"));
+
+        # no ranges: asked again without
+        foreach softlist<string> values in ("a", ("a", "b", "c")) {
+            assertEq(values, get((page(), page("member", values))));
+            assertEq((("member;range=0-*",), ("member",)), server.getAttributes());
+        }
+        # the server returns the usual name, or an option with it
+        assertEq(("a", "b"), get((page(), page("sn", ("a", "b"))), "surname"));
+        assertEq(("a", "b"), get((page(), {"attributes": {"cn": "a", "cn;lang-de": "b"}} + page()
+            + {"attributes": {"cn": "a", "cn;lang-de": "b"}}), "cn"));
+        # no values
+        assertEq((), get((page(), page())));
+        assertEq((), get((page(), page("member"))));
+        # the first values were added between the two searches
+        assertEq(("a", "b"), get((page(), page("member;range=0-0", "a"), page("member;range=1-*", "b"))));
+
+        # the next range is missing, is another one, or does not move on
+        foreach list<auto> second in ((), ("member", "x"), ("member;range=0-1", "x"), ("member;range=3-*", "x"),
+                ("member;range=2-1", "x"), ("member;range=x", "x")) {
+            assertThrows("LDAP-AD-ERROR", sub () {
+                get((page("member;range=0-1", ("a", "b")), page(second[0], second[1])));
+            });
+        }
+        # an error is not taken for a server without ranges
+        assertThrows("LDAP-RESULT-ERROR", get, (({"result": NoAccess},),));
+        assertThrows("LDAP-RESULT-ERROR", get, ((page(), {"result": NoAccess}),));
+        assertThrows("LDAP-RESULT-ERROR", get, ((page("member;range=0-1", "a"), {"result": NoAccess}),));
+    }
+
     poolTest() {
         LdapConnectionPool pool(server.getUri(), {"binddn": "cn=dummy", "password": "dummy"},
             {"min_connections": 1, "max_connections": 1, "health_check": True});
@@ -355,6 +403,8 @@ class FakeLdapServer {
         list<string> cookies = ();
         #! the search bases since then
         list<string> bases = ();
+        #! the requested attributes since then
+        list<list<string>> attributes = ();
         int connections = 0;
 
         # tags of BER (X.690) and of LDAP (RFC 4511)
@@ -394,11 +444,17 @@ class FakeLdapServer {
         self.answers = answers;
         cookies = ();
         bases = ();
+        attributes = ();
     }
 
     list<string> getBases() {
         AutoLock al(m);
         return bases;
+    }
+
+    list<list<string>> getAttributes() {
+        AutoLock al(m);
+        return attributes;
     }
 
     list<string> getCookies() {
@@ -478,6 +534,7 @@ class FakeLdapServer {
         {
             AutoLock al(m);
             bases += FakeLdapServer::next(op, \pos).value.toString("utf8");
+            attributes[attributes.size()] = FakeLdapServer::getAttributes(op, pos);
             if (controls) {
                 cookies += FakeLdapServer::getCookie(controls);
             }
@@ -486,9 +543,14 @@ class FakeLdapServer {
             }
         }
         foreach string dn in (a.entries) {
+            binary attrs = binary();
+            foreach hash<auto> i in ((a.attributes ?? {(a.attribute ?? "cn"): a.value ?? "value"}).pairIterator()) {
+                binary values = (foldl $1 + $2, (map FakeLdapServer::str($1), i.value)) ?? binary();
+                attrs += FakeLdapServer::ber(Sequence, FakeLdapServer::str(i.key)
+                    + FakeLdapServer::ber(SetOf, values));
+            }
             FakeLdapServer::send(s, id, FakeLdapServer::ber(SearchEntry, FakeLdapServer::str(dn)
-                + FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Sequence, FakeLdapServer::str(a.attribute ?? "cn")
-                    + FakeLdapServer::ber(SetOf, FakeLdapServer::str(a.value ?? "value"))))));
+                + FakeLdapServer::ber(Sequence, attrs)));
         }
         foreach string uri in (a.references) {
             FakeLdapServer::send(s, id, FakeLdapServer::ber(SearchReference, FakeLdapServer::str(uri)));
@@ -525,6 +587,21 @@ class FakeLdapServer {
 
     private static send(Socket s, binary id, binary op, *binary controls) {
         s.send(FakeLdapServer::ber(Sequence, FakeLdapServer::ber(Integer, id) + op + (controls ?? binary())));
+    }
+
+    #! Returns the attributes that a search asks for; the position is the one behind the base
+    private static list<string> getAttributes(binary op, int pos) {
+        hash<auto> part;
+        # scope, derefAliases, sizeLimit, timeLimit, typesOnly, and the filter are before them
+        for (int i = 0; i < 7; ++i) {
+            part = FakeLdapServer::next(op, \pos);
+        }
+        list<string> rv = ();
+        pos = 0;
+        while (pos < part.value.size()) {
+            rv += FakeLdapServer::next(part.value, \pos).value.toString("utf8");
+        }
+        return rv;
     }
 
     #! Returns the cookie in the paged results control, which is the only one that a test sends

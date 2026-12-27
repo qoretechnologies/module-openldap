@@ -18,6 +18,9 @@
       @ref OpenLdap::LdapClient::bind() "LdapClient::bind()" also applies to the request, and a client whose connection
       cannot be made secure in this method has no session until it is bound again. The module needs OpenLDAP 2.5.4 or
       later for this
+    - @ref ActiveDirectoryClient::getRangedAttribute() returns the values of a server without range retrieval, such as
+      OpenLDAP; before, it returned an empty list as for a group without members. If a server does not return the next
+      range, an \c LDAP-AD-ERROR exception is raised; before, the values up to there were returned
 
     @section openldap_rel201 openldap Module 2.0.1
 

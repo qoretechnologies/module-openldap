@@ -193,6 +193,7 @@ string sub method_variable_null(LdapClient ldap, string base) {
         addTestCase("LdifWriter test", \testLdifWriter());
         addTestCase("LdapConnectionPool reconnect test", \testConnectionPoolReconnect());
         addTestCase("ActiveDirectoryClient GUID/SID decoding test", \testAdDecoding());
+        addTestCase("ActiveDirectoryClient ranged attribute test", \testAdRangedAttribute());
         addTestCase("LdapClientHelper whoAmI test", \testWhoAmI());
         addTestCase("Extended op OID constants test", \testExtOpConstants());
         addTestCase("Controls on all operations test", \testControlsAllOps());
@@ -2763,6 +2764,20 @@ string sub method_variable_null(LdapClient ldap, string base) {
         binary localSys = <01010000000000051200000000000000>;
         string localSysStr = ActiveDirectoryClient::decodeObjectSid(localSys);
         assertEq("S-1-5-18", localSysStr);
+    }
+
+    #! Test ActiveDirectoryClient::getRangedAttribute() with a server that does not have range retrieval
+    testAdRangedAttribute() {
+        skipIfReadOnly();
+        createTestEntry();
+        on_exit cleanupTestEntry();
+        ActiveDirectoryClient ad(getClient());
+        list<string> classes = ("inetOrgPerson", "posixAccount", "shadowAccount");
+        assertEq(classes, sort(ad.getRangedAttribute(testEntryDn, "objectClass")));
+        assertEq(classes, sort(ad.getRangedAttribute(testEntryDn, "OBJECTCLASS")));
+        assertEq(("Test",), ad.getRangedAttribute(testEntryDn, "surname"));
+        assertEq((), ad.getRangedAttribute(testEntryDn, "telephoneNumber"));
+        assertThrows("LDAP-RESULT-ERROR", \ad.getRangedAttribute(), ("uid=nobody," + peopledn, "objectClass"));
     }
 
     #! Test whoAmI convenience method
