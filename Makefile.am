@@ -17,7 +17,10 @@ EXTRA_DIST = COPYING.MIT COPYING.LGPL AUTHORS README \
 	qore-openldap-module.spec \
 	$(USER_MODULES)
 
-bin_SCRIPTS = bin/qldapadd bin/qldapdelete bin/qldapmodify bin/qldappasswd bin/qldapsearch
+bin_SCRIPTS = bin/qldapadd bin/qldapcompare bin/qldapdelete bin/qldapmodify bin/qldappasswd bin/qldapsearch bin/qldapwhoami
+
+dist_man1_MANS = debian/man/qldapadd.1 debian/man/qldapcompare.1 debian/man/qldapdelete.1 \
+	debian/man/qldapmodify.1 debian/man/qldappasswd.1 debian/man/qldapsearch.1 debian/man/qldapwhoami.1
 
 usermod_DATA = $(USER_MODULES)
 

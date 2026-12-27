@@ -34,18 +34,30 @@ QoreLdapParseResultHelper::QoreLdapParseResultHelper(const char *n_meth, const c
 }
 
 int QoreLdapParseResultHelper::check() const {
-   if (err == LDAP_SUCCESS)
-      return 0;
+    if (err == LDAP_SUCCESS) {
+        return 0;
+    }
 
-   QoreStringNode* desc = l->getErrorText(meth, f, err);
-   if (text)
-      desc->sprintf(": %s", text);
-   if (matched)
-      desc->sprintf(" (matched: '%s')", matched);
-   //if (refs) { }
+    QoreStringNode* desc = l->getErrorText(meth, f, err);
+    if (text) {
+        // strip trailing whitespace/newlines that some LDAP servers (e.g. 389ds) include in diagnosticMessage
+        size_t len = strlen(text);
+        while (len > 0 && (text[len - 1] == '\n' || text[len - 1] == '\r'
+                || text[len - 1] == ' ' || text[len - 1] == '\t')) {
+            --len;
+        }
+        if (len > 0) {
+            desc->concat(": ");
+            desc->concat(text, len);
+        }
+    }
+    if (matched && *matched) {
+        desc->sprintf(" (matched: '%s')", matched);
+    }
+    //if (refs) { }
 
-   xsink->raiseExceptionArg("LDAP-RESULT-ERROR", err, desc);
-   return -1;
+    xsink->raiseExceptionArg("LDAP-RESULT-ERROR", err, desc);
+    return -1;
 }
 
 class LdapClientHolder {

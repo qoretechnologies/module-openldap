@@ -4,7 +4,7 @@
 %modern
 
 %requires openldap
-%requires LdapCli
+%requires LdapCli >= 1.1
 %requires Util
 %requires qore >= 2.3
 
@@ -16,8 +16,8 @@ const ModifyOpts = CommonOpts + {
 };
 
 sub main() {
-    GetOpt g(ModifyOpts);
-    hash opts = g.parse3(\ARGV);
+    string script_name = get_script_name();
+    hash<auto> opts = parse_cli_opts(ModifyOpts, \ARGV, script_name);
 
     Util::TerminalColor color(!opts.nocolor);
 
@@ -29,11 +29,11 @@ sub main() {
 
     *string dn = shift ARGV;
     if (!dn) {
-        ldap_error(color, "missing dn to modify");
+        ldap_usage_error(color, script_name, "missing dn to modify");
     }
 
     if (opts.add && opts.del) {
-        ldap_error(color, "can't use both -a (add) and -x (delete) options together");
+        ldap_usage_error(color, script_name, "can't use both -a (add) and -x (delete) options together");
     }
 
     string mod;
@@ -49,12 +49,12 @@ sub main() {
     list mods = ();
     while (ARGV) {
         *string attr = shift ARGV;
-        if (!attr) {
-            ldap_error(color, "missing attribute name in argument %d (starting with 0)", mods.size());
+        if (!exists attr || attr.empty()) {
+            ldap_usage_error(color, script_name, "missing attribute name in argument %d (starting with 0)", mods.size());
         }
         *string value = shift ARGV;
-        if (!value) {
-            ldap_error(color, "missing attribute value in argument %d (starting with 0)", mods.size());
+        if (!exists value || value.empty()) {
+            ldap_usage_error(color, script_name, "missing attribute value in argument %d (starting with 0)", mods.size());
         }
         # for delete: '-' means delete entire attribute
         if (opts.del && value == "-") {
@@ -64,7 +64,7 @@ sub main() {
     }
 
     if (mods.empty()) {
-        ldap_error(color, "no modifications specified");
+        ldap_usage_error(color, script_name, "no modifications specified");
     }
 
     process_bind_password(\opts);
@@ -87,11 +87,30 @@ sub main() {
 }
 
 sub usage(Util::TerminalColor color) {
-    printf("%s %s [options] <dn> <attr> <value> [...]\n\n", color.bold("usage:"), get_script_name());
+    string name = get_script_name();
+    printf("%s %s [options] <dn> <attr> <value> [...]\n\n", color.bold("usage:"), name);
+    printf("Modifies attributes of an existing LDAP entry (replaces values by default).\n\n");
     printf("%s\n", color.bold("Modify Options:"));
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-a,--add", 22)), "add values (default is to replace)");
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-x,--delete", 22)), sprintf("delete values; use %s to delete entire attribute", color.dim("'-'")));
     printf("\n");
     print_common_usage(color);
+    print_examples(color, (
+        {
+            "desc": "Replace a user's email address and telephone number",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D cn=admin,dc=example,dc=com -W \\\n"
+                "    uid=jdoe,ou=people,dc=example,dc=com mail jdoe@new.example.com telephoneNumber +1-555-0100", name),
+        },
+        {
+            "desc": "Add a member to a group",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D cn=admin,dc=example,dc=com -W -a \\\n"
+                "    cn=devs,ou=groups,dc=example,dc=com member uid=jdoe,ou=people,dc=example,dc=com", name),
+        },
+        {
+            "desc": "Delete an entire attribute from an entry",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D cn=admin,dc=example,dc=com -W -x \\\n"
+                "    uid=jdoe,ou=people,dc=example,dc=com description -", name),
+        },
+    ));
     exit(0);
 }

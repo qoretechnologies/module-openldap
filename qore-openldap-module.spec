@@ -87,8 +87,6 @@ cmake --build build --target docs -- %{?_smp_mflags}
 %install
 DESTDIR=%{buildroot} cmake --install build
 %qore_install_aot_sources qlib
-install -d %{buildroot}%{_mandir}/man1
-install -m 644 debian/man/*.1 %{buildroot}%{_mandir}/man1/
 sed -i '1s|^#!/usr/bin/env qore$|#!/usr/bin/qore|' %{buildroot}%{_bindir}/qldap*
 find %{buildroot}%{_libdir}/qore-modules -type f -name '*.qmod' -exec chmod 755 {} +
 %if %{with docs}
@@ -120,6 +118,8 @@ python3 -B -W error rpm/run-tests.py --build-dir "$PWD/build"
 %changelog
 * Sun Dec 27 2026 David Nichols <david@qore.org> - 2.0.1-1
 - Update to version 2.0.1 (search result code checking, LdapHelper/LdapConnectionPool 1.0.1).
+- Strip trailing whitespace/newlines from LDAP server diagnostic messages.
+- Improve qldap* CLI help with examples and friendly argument errors; expand and install man pages via CMake.
 
 * Fri Oct 02 2026 David Nichols <david@qore.org> - 2.0-2
 - Package six compiled/source helpers, compiler metadata and all seven CLI tools.

@@ -11,6 +11,8 @@
     - Added the constants @ref OpenLdap::LDAP_NO_SUCH_OBJECT "LDAP_NO_SUCH_OBJECT",
       @ref OpenLdap::LDAP_BUSY "LDAP_BUSY", and @ref OpenLdap::LDAP_UNAVAILABLE "LDAP_UNAVAILABLE"; see
       @ref ldap_result_constants
+    - Improved all seven \c qldap* command-line tools with usage descriptions, examples in \c --help, and friendly
+      argument error messages; expanded all seven manual pages and installed them through CMake
 
     @subsection openldap_rel201_fixes Bug Fixes
 
@@ -27,6 +29,9 @@
       \c False as for an entry that does not exist
     - @ref LdapClientHelper::searchEntries() and @ref ActiveDirectoryClient::getRangedAttribute() raise an exception if the
       search base or the entry does not exist; before, they returned an empty list
+    - Stripped trailing whitespace and newlines from server diagnostic messages in \c LDAP-RESULT-ERROR exceptions so
+      servers such as 389 Directory Server do not introduce extra blank lines in error output
+    - Fixed \c qldapcompare and \c qldapmodify rejecting \c "0" as a missing attribute value
 
     @anchor openldap_rel13
     @section openldap_rel20 openldap Module 2.0

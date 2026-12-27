@@ -4,7 +4,7 @@
 %modern
 
 %requires openldap
-%requires LdapCli
+%requires LdapCli >= 1.1
 %requires Util
 %requires qore >= 2.3
 
@@ -26,8 +26,8 @@ const SearchOpts = CommonOpts + {
 };
 
 sub main() {
-    GetOpt g(SearchOpts);
-    hash opts = g.parse3(\ARGV);
+    string script_name = get_script_name();
+    hash<auto> opts = parse_cli_opts(SearchOpts, \ARGV, script_name);
 
     Util::TerminalColor color(!opts.nocolor);
 
@@ -40,7 +40,7 @@ sub main() {
     if (opts.scope) {
         *int scope = ScopeMap{opts.scope};
         if (!exists scope) {
-            ldap_error(color, "invalid scope %y (expecting one of %y)", opts.scope, ScopeMap.keys());
+            ldap_usage_error(color, script_name, "invalid scope %y (expecting one of %y)", opts.scope, ScopeMap.keys());
         }
         opts.scope = scope;
     }
@@ -93,7 +93,10 @@ sub main() {
 }
 
 sub usage(Util::TerminalColor color) {
-    printf("%s %s [options] [filter] [attr ...]\n\n", color.bold("usage:"), get_script_name());
+    string name = get_script_name();
+    printf("%s %s [options] [filter] [attr ...]\n\n", color.bold("usage:"), name);
+    printf("Searches an LDAP directory and displays matching entries.\n");
+    printf("Defaults to filter '(objectClass=*)' and returns all user attributes.\n\n");
     printf("%s\n", color.bold("Search Options:"));
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-b,--basedn=ARG", 22)), "base dn for search");
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-s,--scope=ARG", 22)), sprintf("search scope: %s", color.dim("base|one|sub|children")));
@@ -102,5 +105,20 @@ sub usage(Util::TerminalColor color) {
     printf("  %s  %s\n", color.key(TerminalColor::padRight("-c,--count", 22)), "show entry count only");
     printf("\n");
     print_common_usage(color);
+    print_examples(color, (
+        {
+            "desc": "Search for a user by uid and return only cn and mail",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -D cn=admin,dc=example,dc=com -W \\\n"
+                "    -b ou=people,dc=example,dc=com '(uid=jdoe)' cn mail", name),
+        },
+        {
+            "desc": "Export all person entries in LDIF format",
+            "cmd": sprintf("%s -H ldap://ldap.example.com -b dc=example,dc=com -L '(objectClass=person)'", name),
+        },
+        {
+            "desc": "Count all entries under a subtree using paged results",
+            "cmd": sprintf("%s -H ldaps://ldap.example.com -b dc=example,dc=com -p 200 -c '(objectClass=*)'", name),
+        },
+    ));
     exit(0);
 }
