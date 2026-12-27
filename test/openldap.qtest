@@ -2603,6 +2603,20 @@ string sub method_variable_null(LdapClient ldap, string base) {
             assertEq("cn=%41", new LdapUrl("ldap://h/cn=%2541").baseDn, "decoded once");
         }
 
+        # libldap would read these characters in a host as the end of the host or of the URL, or as brackets
+        foreach string c in (" ", "/", "?", "#", ",", "[", "]") {
+            string encoded = sprintf("%%%02x", ord(c));
+            foreach string host in (encoded, "a" + encoded, encoded + "a", "a" + encoded + "b:389",
+                    "[::1" + encoded + "]") {
+                assertThrows("LDAP-URL-ERROR", "host", sub () { new LdapUrl("ldap://" + host + "/dc=x"); });
+            }
+            if (c != "/") {
+                assertThrows("LDAP-URL-ERROR", "host", sub () { new LdapUrl("ldap://a" + c + "b/dc=x"); });
+            }
+        }
+        assertThrows("LDAP-URL-ERROR", "host", sub () { new LdapUrl("ldap://%5Bx%5D:389/"); });
+        assertEq("ldap://a-b.c_d:389", new LdapUrl("ldap://a%2db.c%5fd:389/dc=x").getServerUri());
+
         # no hexadecimal digits, no UTF-8, and a character 0
         foreach string part in ("%", "a%4", "%zz", "%e9", "%00") {
             foreach string pre in ("ldap://", "ldap://h/", "ldap://h/?", "ldap://h/???", "ldap://h/????", "ldap://h/????x=") {
@@ -3315,6 +3329,24 @@ string sub method_variable_null(LdapClient ldap, string base) {
             LdapUrl url("ldap://[fe80::1]/dc=test");
             assertEq("fe80::1", url.host);
             assertFalse(exists url.port);
+            assertEq("ldap://[fe80::1]", url.getServerUri());
+        }
+
+        # the address is put into brackets again; a zone has an encoded percent sign (RFC 6874)
+        foreach string server in ("ldap://[::1]", "ldap://[::1]:389", "ldaps://[fe80::1%25eth0]:636") {
+            LdapUrl url(server + "/dc=test");
+            assertEq(server, url.getServerUri());
+            assertEq(server + "/dc=test", url.toString());
+            assertEq(url.host, new LdapUrl(url.toString()).host);
+        }
+        assertEq("fe80::1%eth0", new LdapUrl("ldap://[fe80::1%25eth0]/").host);
+
+        # no closing bracket, no address, and no port after the bracket
+        foreach string host in ("[", "[::1", "[::1:389", "[]", "[]:389", "[::1]x", "[::1]389", "[::1]:", "[::1]:x",
+                "[::1]:389x", "[::1]]", "[[::1]]") {
+            foreach string path in ("", "/", "/dc=x") {
+                assertThrows("LDAP-URL-ERROR", "host", sub () { new LdapUrl("ldap://" + host + path); });
+            }
         }
     }
 

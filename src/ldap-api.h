@@ -46,7 +46,8 @@
 #define QORE_OPENLDAP_FUNCS(X) \
     X(ber_bvecfree) X(ber_bvfree) X(ber_dupbv) X(ber_free) X(ber_init) X(ber_memfree) \
     X(ber_scanf) X(ber_sockbuf_ctrl) \
-    X(ldap_add_ext) X(ldap_compare_ext) X(ldap_connect) X(ldap_control_create) X(ldap_control_free) X(ldap_controls_free) \
+    X(ldap_abandon_ext) X(ldap_add_ext) X(ldap_compare_ext) X(ldap_connect) X(ldap_control_create) \
+    X(ldap_control_free) X(ldap_controls_free) \
     X(ldap_create_page_control) X(ldap_delete_ext) X(ldap_err2string) X(ldap_extended_operation) \
     X(ldap_first_attribute) X(ldap_first_entry) X(ldap_get_dn) X(ldap_get_option) X(ldap_get_values_len) \
     X(ldap_initialize) X(ldap_memfree) X(ldap_memvfree) X(ldap_modify_ext) X(ldap_msgfree) \
@@ -83,6 +84,7 @@ DLLLOCAL void qore_openldap_unload();
 #define ber_pvt_opt_on (*qore_openldap_api.ber_pvt_opt_on_addr)
 #define ber_scanf (*qore_openldap_api.p_ber_scanf)
 #define ber_sockbuf_ctrl (*qore_openldap_api.p_ber_sockbuf_ctrl)
+#define ldap_abandon_ext (*qore_openldap_api.p_ldap_abandon_ext)
 #define ldap_add_ext (*qore_openldap_api.p_ldap_add_ext)
 #define ldap_compare_ext (*qore_openldap_api.p_ldap_compare_ext)
 #define ldap_connect (*qore_openldap_api.p_ldap_connect)

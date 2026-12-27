@@ -92,6 +92,9 @@ private:
     DLLLOCAL static int next(LDAP* ld, char*** refsp, int* cntp, void* params);
 
     //! checks a new connection with the sandbox policy; returns 0 for OK
+    /** An operation is refused before it starts where the network is restricted, see qore_ldap_check_network(); this is
+        for a policy that is set while the operation runs
+    */
     DLLLOCAL int checkAddress(const LDAPURLDesc* srv, const struct sockaddr* addr);
     //! makes the STARTTLS request (RFC 4511 4.14); returns 0 if the server is ready for TLS
     DLLLOCAL int startTls(Sockbuf* sb);
