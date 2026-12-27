@@ -43,10 +43,11 @@ ldap.saslBind({
     @section openldapsaslguidehardened Hardened SASL/GSSAPI Bind
 
     The example below shows a hardened GSSAPI bind against Active Directory
-    over LDAPS. Channel binding defends against credential relay; the
-    security properties and SSF floors force strong integrity and
-    confidentiality protection; disabling host canonicalization prevents
-    DNS-based service principal spoofing.
+    over LDAPS. Channel binding defends against credential relay; TLS
+    protects the connection, and the security layer of SASL is turned off, as
+    Active Directory closes the connection if it is asked for a second layer
+    inside TLS; disabling host canonicalization prevents DNS-based service
+    principal spoofing.
 
     @code{.py}
 %modern
@@ -55,9 +56,7 @@ LdapClient ldap("ldaps://ad.example.com");
 ldap.saslBind({
     "mechanism": "GSSAPI",
     "channel-binding": "tls-endpoint",
-    "secprops": "minssf=128,maxssf=256,noanonymous",
-    "ssf-min": 128,
-    "ssf-max": 256,
+    "secprops": "maxssf=0,noanonymous",
     "nocanon": True,
 });
     @endcode
@@ -120,6 +119,8 @@ ldap.saslBind({
     - Set @c "ssf-min" to a non-zero value (typically @c 128) to force a
       minimum integrity/confidentiality floor even when the server would
       otherwise accept weaker protection
+    - Active Directory accepts no security layer inside TLS: use \c "maxssf=0,noanonymous" there, and no
+      \c "ssf-min"
 
     @note SASL channel binding requires OpenLDAP 2.6 or later at both build
     and run time. On older client libraries, passing the @c "channel-binding"

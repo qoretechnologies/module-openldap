@@ -45,6 +45,30 @@ module LdapActiveDirectory {
     automatic paged search, range retrieval for large multi-valued attributes,
     objectGUID/objectSid decoding, and deleted object search.
 
+    @section ldapadsearch Searches
+
+    - A domain controller returns at most 1000 entries for a search without paging; @ref ActiveDirectoryClient reads all
+      pages
+    - It returns the values of an attribute with many values, such as \c member of a large group, in ranges of 1500; see
+      @ref ActiveDirectoryClient::getRangedAttribute()
+    - A search from the root of a domain also returns references to the ForestDnsZones, DomainDnsZones, and Configuration
+      partitions; see @ref ActiveDirectoryClient for the \c no-referrals option
+
+    @section ldapadgssapi Logins with Kerberos
+
+    For a login with GSSAPI (see \c LdapClient::saslBind() in the openldap module):
+    - With TLS, turn the security layer of SASL off with <tt>"ssf-max": 0</tt>; Active Directory closes the connection if
+      it is asked for a second layer inside TLS
+    - Without TLS, leave the option out: a domain controller requires the security layer by default, and answers with the
+      error "Strong(er) authentication required" without it
+    - If the address of the server resolves to another name than the one that its Kerberos service principal has, set
+      <tt>"nocanon": True</tt>; otherwise, the library asks for a ticket for that other name
+
+    @code{.py}
+ActiveDirectoryClient ad("ldap://dc.example.com", {"starttls": True, "no-referrals": True});
+ad.getClient().saslBind({"mechanism": "GSSAPI", "ssf-max": 0, "nocanon": True});
+    @endcode
+
     @subpage ldapactivedirectoryreleasenotes
 */
 
@@ -68,7 +92,8 @@ module LdapActiveDirectory {
     \c LDAP-RESULT-ERROR exception.  Create the client with the \c no-referrals option for such searches;
     the entries of the other servers are then missing without an error:
     @code{.py}
-ActiveDirectoryClient ad("ldap://dc.example.com", {"binddn": dn, "password": password, "no-referrals": True});
+ActiveDirectoryClient ad("ldap://dc.example.com", {"binddn": dn, "password": password, "starttls": True,
+    "no-referrals": True});
     @endcode
 */
 public class ActiveDirectoryClient inherits LdapClientHelper {
