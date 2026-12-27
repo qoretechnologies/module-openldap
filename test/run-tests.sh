@@ -71,6 +71,8 @@ qore --enable-debug RestrictedProgramLoad.qtest -v || TEST_RESULT=1
 qore --enable-debug SearchResult.qtest -v || TEST_RESULT=1
 # the module loads with any patch release of its OpenLDAP release series (needs no LDAP server)
 qore --enable-debug LibraryVersion.qtest -v || TEST_RESULT=1
+# the "starttls" option (needs no LDAP server)
+qore --enable-debug StartTls.qtest -v || TEST_RESULT=1
 
 # Cleanup Docker container if requested
 if [ $USE_DOCKER -eq 1 ] && [ $CLEANUP -eq 1 ]; then

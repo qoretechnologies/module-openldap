@@ -888,10 +888,16 @@ protected:
     }
 
     DLLLOCAL int unbindIntern(ExceptionSink* xsink, int my_timeout_ms = 0) {
-        ldap_unbind_ext_s(ldp, 0, 0);
-        ldp = 0;
+        closeIntern();
 
         return initIntern(xsink, "bind", my_timeout_ms);
+    }
+
+    DLLLOCAL void closeIntern() {
+        if (ldp) {
+            ldap_unbind_ext_s(ldp, 0, 0);
+            ldp = 0;
+        }
     }
 
     DLLLOCAL int initIntern(ExceptionSink* xsink, const char* m, const QoreStringNode& uristr) {
@@ -902,6 +908,41 @@ protected:
     }
 
     DLLLOCAL int initIntern(ExceptionSink* xsink, const char* m, int my_timeout_ms = 0) {
+        int rc = openIntern(xsink, m, my_timeout_ms);
+        // if STARTTLS is required, a context without it is not left behind: the next operation would use it
+        if (rc && tls) {
+            closeIntern();
+        }
+        return rc;
+    }
+
+    //! opens the connection and issues a STARTTLS as the first request on it, if it is not already secure
+    /** RFC 4511 4.14.1: no other operation may be outstanding.  A server can count a request as outstanding for a
+        moment after the client has its answer, so nothing may be sent before.
+    */
+    DLLLOCAL int startTlsIntern(ExceptionSink* xsink, const char* m, int my_timeout_ms) {
+        // sends no request; with ldaps:// (which can be one of several URIs) the connection is secure then
+        if (checkLdapError(m, "ldap_connect", ldap_connect(ldp), xsink)) {
+            return -1;
+        }
+        if (ldap_tls_inplace(ldp)) {
+            return 0;
+        }
+        // ldap_start_tls_s() has no timeout argument: it waits for the answer as long as this option says
+        bool own_timeout = my_timeout_ms && my_timeout_ms != timeout_ms;
+        if (own_timeout) {
+            TimeoutHelper timeout(my_timeout_ms);
+            ldap_set_option(ldp, LDAP_OPT_TIMEOUT, &timeout);
+        }
+        int rc = ldap_start_tls_s(ldp, 0, 0);
+        if (own_timeout) {
+            TimeoutHelper timeout(timeout_ms);
+            ldap_set_option(ldp, LDAP_OPT_TIMEOUT, &timeout);
+        }
+        return checkLdapError(m, "ldap_start_tls_s", rc, xsink);
+    }
+
+    DLLLOCAL int openIntern(ExceptionSink* xsink, const char* m, int my_timeout_ms) {
         if (checkLdapError(m, "ldap_initialize", ldap_initialize(&ldp, uri->getBuffer()), xsink))
             return -1;
 
@@ -938,6 +979,10 @@ protected:
         if (qore_check_cancel(xsink))
             return -1;
 
+        if (tls) {
+            return startTlsIntern(xsink, m, my_timeout_ms);
+        }
+
         // force a connection to the server with an empty search request and ignore the result
         int msgid;
         if (checkLdapError(m, "ldap_search_ext", ldap_search_ext(ldp, 0, LDAP_SCOPE_BASE, 0, 0, 0, 0, 0, 0, 0, &msgid), xsink))
@@ -948,13 +993,6 @@ protected:
             return -1;
         }
         ldap_msgfree(res);
-
-        // issue a STARTTLS if necessary
-        if (tls && !ldap_tls_inplace(ldp)) {
-            if (checkLdapError("constructor", "ldap_start_tls_s", ldap_start_tls_s(ldp, 0, 0), xsink))
-                return -1;
-            //printd(0, "QoreLdapClient::initIntern() STARTTLS successful\n");
-        }
 
         return 0;
     }
@@ -1086,10 +1124,7 @@ public:
 
     DLLLOCAL int destructor(ExceptionSink* xsink) {
         AutoLocker al(m);
-        if (ldp) {
-            ldap_unbind_ext_s(ldp, 0, 0);
-            ldp = 0;
-        }
+        closeIntern();
 
         if (uri) {
             uri->deref();
@@ -1114,7 +1149,8 @@ public:
 
     DLLLOCAL int bind(ExceptionSink* xsink, const QoreHashNode& bindh, int my_timeout_ms = 0) {
         AutoLocker al(m);
-        if (checkValidIntern("bind", xsink))
+        // a client whose last connection could not be made secure has no context, but can bind again
+        if (!uri && checkValidIntern("bind", xsink))
             return -1;
 
         if (unbindIntern(xsink, my_timeout_ms))

@@ -4,7 +4,7 @@ project(qore-openldap-module)
 
 set (VERSION_MAJOR 2)
 set (VERSION_MINOR 0)
-set (VERSION_PATCH 1)
+set (VERSION_PATCH 2)
 
 if (${VERSION_PATCH})
     set(PROJECT_VERSION "${VERSION_MAJOR}.${VERSION_MINOR}.${VERSION_PATCH}")
@@ -45,6 +45,19 @@ endif()
 include(CheckSymbolExists)
 set(_saved_cmake_required_includes "${CMAKE_REQUIRED_INCLUDES}")
 list(APPEND CMAKE_REQUIRED_INCLUDES ${OpenLDAP_INCLUDE_DIR} ${SASL2_INCLUDE_DIR})
+
+# ldap_connect() is not in earlier versions
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("#include <ldap.h>
+    #if LDAP_VENDOR_VERSION < 20504
+    #error too old
+    #endif
+    int main() { return 0; }"
+    HAVE_OPENLDAP_2_5_4)
+if (NOT HAVE_OPENLDAP_2_5_4)
+    message(FATAL_ERROR "OpenLDAP 2.5.4 or later is required; the headers in ${OpenLDAP_INCLUDE_DIR} are from an earlier version")
+endif()
+
 check_symbol_exists(LDAP_OPT_X_SASL_CBINDING "ldap.h" HAVE_LDAP_SASL_CBINDING)
 set(CMAKE_REQUIRED_INCLUDES "${_saved_cmake_required_includes}")
 unset(_saved_cmake_required_includes)
