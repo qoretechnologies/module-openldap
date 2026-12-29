@@ -684,16 +684,22 @@ public class LdapPagedSearchIterator inherits AbstractIterator {
         bool isValid = False;
         # the cookie for the next page; empty for the first page, and NOTHING if there are no more pages
         *binary cookie = binary();
+        # cumulative response size limit across all pages of this iterator (0 = unlimited)
+        int totalResponseLimit = 0;
+        # cumulative response bytes accounted across pages read so far
+        int responseBytesUsed = 0;
     }
 
     #! Creates the iterator; the search is made with the first call of next()
     /**
         @param client the client to search with
         @param searchOpts search options for @ref OpenLdap::LdapClient::search() "LdapClient::search()";
-        \c "page-size" is @ref DefaultPageSize if not set
+        \c "page-size" is @ref DefaultPageSize if not set; if \c "max_response_size" is set (or inherited from
+        \a client), the limit applies cumulatively across all pages read by this iterator
         @param timeout optional timeout for each page
 
         @throw LDAP-SEARCH-ERROR the page size is not positive
+        @throw LDAP-OPTION-ERROR an invalid \c "max_response_size" option was given
     */
     constructor(LdapClient client, hash<auto> searchOpts, *timeout timeout) {
         self.client = client;
@@ -701,6 +707,11 @@ public class LdapPagedSearchIterator inherits AbstractIterator {
         searchTimeout = timeout;
         if (int(self.searchOpts."page-size") <= 0) {
             throw "LDAP-SEARCH-ERROR", sprintf("the page size must be positive; got %y", searchOpts."page-size");
+        }
+        if (searchOpts.hasKey("max_response_size") && exists searchOpts.max_response_size) {
+            totalResponseLimit = parseMaxResponseSize(searchOpts.max_response_size);
+        } else {
+            totalResponseLimit = client.getMaxResponseSize();
         }
     }
 
@@ -723,6 +734,8 @@ public class LdapPagedSearchIterator inherits AbstractIterator {
 
         @throw LDAP-RESULT-ERROR the server refused the search or a later page; the iteration has ended then
         @throw LDAP-ERROR an error occurred performing the search; the iteration has ended then
+        @throw LDAP-RESPONSE-SIZE-ERROR cumulative response size across pages exceeded \c max_response_size; the
+        iteration has ended then
     */
     bool next() {
         if (isValid) {
@@ -732,13 +745,32 @@ public class LdapPagedSearchIterator inherits AbstractIterator {
         # a page can be empty although it is not the last one
         while (dnList.empty() && exists cookie) {
             hash<auto> opts = searchOpts + {"page-cookie": cookie};
+            if (totalResponseLimit > 0) {
+                int remaining = totalResponseLimit - responseBytesUsed;
+                # pass at least 1 (0 means unlimited): every entry counts >= 8 bytes, so an empty
+                # trailing page succeeds while any entry raises LDAP-RESPONSE-SIZE-ERROR
+                opts.max_response_size = remaining > 0 ? remaining : 1;
+            }
             # after an error the search cannot be continued
-            cookie = NOTHING;
-            hash<auto> page = client.search(opts, searchTimeout);
+            remove cookie;
+            hash<auto> page;
+            try {
+                page = client.search(opts, searchTimeout);
+            } catch (hash<ExceptionInfo> ex) {
+                if (ex.err == "LDAP-RESPONSE-SIZE-ERROR" && totalResponseLimit > 0) {
+                    # report the iterator's overall limit rather than the per-page remaining budget
+                    throw "LDAP-RESPONSE-SIZE-ERROR", sprintf("LDAP response size exceeded the configured "
+                        "max_response_size limit of %d bytes", totalResponseLimit);
+                }
+                rethrow;
+            }
             if (page.cookie.size()) {
                 cookie = page.cookie;
             }
             entries = page.entries;
+            if (totalResponseLimit > 0) {
+                responseBytesUsed += LdapPagedSearchIterator::measureEntries(entries);
+            }
             dnList = keys entries;
         }
         return isValid = !dnList.empty();
@@ -766,6 +798,52 @@ public class LdapPagedSearchIterator inherits AbstractIterator {
         dnList = ();
         isValid = False;
         cookie = binary();
+        responseBytesUsed = 0;
+    }
+
+    private static int parseMaxResponseSize(auto val) {
+        if (val.typeCode() == NT_INT) {
+            if (val < 0) {
+                throw "LDAP-OPTION-ERROR", sprintf("'max_response_size' must be a non-negative integer (got %d)", val);
+            }
+            return val;
+        }
+        if (val.typeCode() == NT_STRING) {
+            string s = trim(val);
+            if (s !~ /^\+?[0-9]+$/) {
+                throw "LDAP-OPTION-ERROR", "'max_response_size' must be a non-negative base-10 integer";
+            }
+            string digits = regex_subst(s, "^\\+?0*", "");
+            if (digits == "") {
+                digits = "0";
+            }
+            int v = int(digits);
+            if (v < 0 || string(v) != digits) {
+                throw "LDAP-OPTION-ERROR", "'max_response_size' integer value overflows 64-bit signed integer";
+            }
+            return v;
+        }
+        throw "LDAP-OPTION-ERROR", sprintf("'max_response_size' must be a non-negative integer (got type '%s')",
+            val.type());
+    }
+
+    private static int measureEntries(hash<auto> page_entries) {
+        int total = 0;
+        foreach hash<auto> ep in (page_entries.pairIterator()) {
+            total += ep.key.size() + 8;
+            foreach hash<auto> ap in (ep.value.pairIterator()) {
+                total += ap.key.size() + 8;
+                auto v = ap.value;
+                if (v.typeCode() == NT_LIST) {
+                    foreach auto item in (v) {
+                        total += item.size() + 8;
+                    }
+                } else if (exists v) {
+                    total += v.size() + 8;
+                }
+            }
+        }
+        return total;
     }
 
     # tells the server that no more pages are needed (RFC 2696 section 3: a page size of 0)

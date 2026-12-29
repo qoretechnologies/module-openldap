@@ -302,6 +302,7 @@ my LdapClient $ldap("ldaps://ldap.example.com:389", ("starttls": True, "timeout"
     - \c starttls: (boolean) if set, then a \c STARTTLS command will be executed if a secure connection is not already established; note that setting this option will ensure secure connections regardless of the scheme in the URI; connections that follow a referral use the same TLS settings.  If a secure connection has already been established (for example by using a \c "ldaps" scheme in the URI), then this parameter is ignored; if the \c STARTTLS command fails, then an \c LDAP-ERROR exception is raised and the connection is closed: there is no fallback to a connection without TLS
     - \c "binary-attributes": an optional list of attribute names that should be returned as binary data (type \c binary) in search results; these are in addition to the built-in list of known binary attributes (e.g., \c "jpegPhoto", \c "userCertificate", \c "objectGUID", etc.)
     - \c "all-binary": (boolean) if set, then all attribute values in search results are returned as binary data
+    - \c "max_response_size": (optional integer or base-10 integer string, default \c 0 meaning unlimited) maximum cumulative response size in bytes for search results (across all entries, attributes, values, and pages) and extended operations; exceeding the limit raises \c LDAP-RESPONSE-SIZE-ERROR. When a limit is active, searches read message by message (\c LDAP_MSG_ONE) and abandon the search (\c ldap_abandon_ext()) as soon as the limit is exceeded; note that a single entry still arrives whole in \c libldap before it is counted (\c LBER_SB_OPT_SET_MAX_INCOMING is not set because it breaks the TCP session on BER framing length rather than raising \c LDAP-RESPONSE-SIZE-ERROR)
 
     @note If no \c "timeout" option is given, a default timeout value of 60 seconds is set automatically
 
@@ -310,6 +311,7 @@ my LdapClient $ldap("ldaps://ldap.example.com:389", ("starttls": True, "timeout"
     @note strings are converted to UTF-8 before sending to the server if necessary
 
     @throw LDAP-ERROR an error occurred creating the ldap session context
+    @throw LDAP-OPTION-ERROR an invalid option value was given (such as a negative or non-integer \c "max_response_size")
     @throw ENCODING-CONVERSION-ERROR this exception could be thrown if there is an error converting any string's encoding to UTF-8 before sending to the server
  */
 LdapClient::constructor(string uri, *hash options) [flags=NAMED_ARGS] {
@@ -416,6 +418,7 @@ my hash $h = $ldap.search(("base": "dc=example,dc=cp,", "filter": "(objectClass=
     - \c "binary-attributes": an optional list of attribute names that should be returned as binary data for this search
     - \c "page-size": an optional integer specifying the page size for paged results (RFC 2696); when set, the search will automatically use paged results to retrieve all entries even if the server imposes a size limit; this is essential for Active Directory where the default limit is 1000 entries
     - \c "page-cookie": an optional binary value to read only one page of paged results, so that not all entries are in memory at the same time: an empty value for the first page, and then the \c "cookie" value returned with the page before; the return value has another format in this case, see below.  \c "page-size" is required with it.  The other options must be the same for all pages, and the cookie is only valid on the same connection; servers can allow only one paged search at a time on a connection.  See @ref LdapPagedSearchIterator for an iterator that uses this option
+    - \c "max_response_size": (optional integer or base-10 integer string) per-search override for the maximum cumulative response size in bytes across all entries, attributes, values, and pages (\c 0 disables the limit for this search); exceeding the limit raises \c LDAP-RESPONSE-SIZE-ERROR
     @param timeout an optional timeout; if no timeout is given or a timeout of 0 is given, the default timeout for the LdapClient object is used instead; note that like all %Qore functions and methods taking timeout values, a relative date/time value can be used to make the units clear (i.e. \c 20s = twenty seconds, etc.); integers are treated as values in milliseconds, relative date/time values have a maximum resolution of 1 millisecond
     @param controls an optional list of LDAP server controls to send with the request; each element is a hash with the following keys:
     - \c "oid": (string) the control OID; see @ref ldap_control_constants for common control OIDs
@@ -435,6 +438,8 @@ my hash $h = $ldap.search(("base": "dc=example,dc=cp,", "filter": "(objectClass=
 
     @note A reference to another server that is not followed is not reported: with the \c no-referrals option, or if the other server cannot be reached, the search counts as complete, and only the entries of the server that was asked are returned; if the other server does not support the same TLS settings, the search raises an exception
     @throw LDAP-CONTROL-ERROR invalid control specification
+    @throw LDAP-OPTION-ERROR invalid \c "max_response_size" option value
+    @throw LDAP-RESPONSE-SIZE-ERROR cumulative search response size exceeded \c max_response_size
     @throw ENCODING-CONVERSION-ERROR this exception could be thrown if there is an error converting any string's encoding to UTF-8 before sending to the server
  */
 hash LdapClient::search(hash search_options, *timeout timeout, *softlist controls) [flags=NAMED_ARGS] {
@@ -497,6 +502,15 @@ hash LdapClient::search(hash search_options, *timeout timeout, *softlist control
         }
     }
 
+    // check for per-search max_response_size override
+    int64 override_limit = -1;
+    QoreValue mrs = search_options->getKeyValue("max_response_size");
+    if (!mrs.isNullOrNothing()) {
+        if (QoreLdapClient::parseMaxResponseSize(mrs, override_limit, xsink)) {
+            return 0;
+        }
+    }
+
     // check for paged results
     QoreValue ps = search_options->getKeyValue("page-size");
     int page_size = (int)ps.getAsBigInt();
@@ -514,7 +528,7 @@ hash LdapClient::search(hash search_options, *timeout timeout, *softlist control
             return 0;
         }
         SimpleRefHolder<BinaryNode> next_cookie;
-        ReferenceHolder<QoreHashNode> entries(ldap->searchPaged(xsink, base, scope, filter, *attrl, false, page_size, timeout, ctrl_list, search_binary.get(), cookie, &next_cookie), xsink);
+        ReferenceHolder<QoreHashNode> entries(ldap->searchPaged(xsink, base, scope, filter, *attrl, false, page_size, timeout, ctrl_list, search_binary.get(), cookie, &next_cookie, override_limit), xsink);
         if (!entries) {
             return 0;
         }
@@ -525,10 +539,10 @@ hash LdapClient::search(hash search_options, *timeout timeout, *softlist control
     }
 
     if (page_size > 0) {
-        return ldap->searchPaged(xsink, base, scope, filter, *attrl, false, page_size, timeout, ctrl_list, search_binary.get());
+        return ldap->searchPaged(xsink, base, scope, filter, *attrl, false, page_size, timeout, ctrl_list, search_binary.get(), nullptr, nullptr, override_limit);
     }
 
-    return ldap->search(xsink, base, scope, filter, *attrl, false, timeout, ctrl_list, search_binary.get());
+    return ldap->search(xsink, base, scope, filter, *attrl, false, timeout, ctrl_list, search_binary.get(), override_limit);
 }
 
 //! add ldap an entry and attributes
@@ -745,9 +759,35 @@ hash<auto> result = ldap.extendedOp(LDAP_EXOP_WHO_AM_I);
 
     @throw LDAP-NO-CONTEXT the LDAP session is not connected
     @throw LDAP-ERROR an error occurred performing the extended operation
+    @throw LDAP-RESPONSE-SIZE-ERROR extended operation response size exceeded \c max_response_size
  */
 hash<auto> LdapClient::extendedOp(string oid, *binary value, *timeout timeout) [flags=NAMED_ARGS] {
     return ldap->extendedOp(xsink, oid, value && value->size() ? value : nullptr, timeout);
+}
+
+//! sets the maximum cumulative response size in bytes for search results and extended operations
+/** @param max_response_size non-negative integer (\c 0 disables the limit)
+
+    @throw LDAP-OPTION-ERROR a negative value was passed
+ */
+nothing LdapClient::setMaxResponseSize(int max_response_size) {
+    ldap->setMaxResponseSize(QoreValue(max_response_size), xsink);
+}
+
+//! sets the maximum cumulative response size in bytes for search results and extended operations
+/** @param max_response_size non-negative base-10 integer string (\c "0" disables the limit)
+
+    @throw LDAP-OPTION-ERROR an invalid or overflowing string was passed
+ */
+nothing LdapClient::setMaxResponseSize(string max_response_size) {
+    ldap->setMaxResponseSize(QoreValue(const_cast<QoreStringNode*>(max_response_size)), xsink);
+}
+
+//! returns the configured maximum cumulative response size in bytes (\c 0 means unlimited)
+/** @return the configured \c max_response_size value in bytes
+ */
+int LdapClient::getMaxResponseSize() [flags=RET_VALUE_ONLY] {
+    return ldap->getMaxResponseSize();
 }
 
 //! returns the URI string used to connect to the LDAP server

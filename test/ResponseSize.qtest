@@ -1,0 +1,491 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%prepend-module-path "${SCRIPT_DIR}/../qlib"
+
+%requires qore >= 3.0
+%requires QUnit
+%requires openldap
+%requires LdapHelper
+
+%exec-class LdapResponseSizeTest
+
+class LdapResponseSizeTest inherits QUnit::Test {
+    private {
+        MockLdapServer server();
+        const Base = "dc=test";
+    }
+
+    constructor() : Test("LdapResponseSizeTest", "1.0", \ARGV) {
+        addTestCase("max_response_size option validation and copy()", \testOptionValidation());
+        addTestCase("single-page LDAP_MSG_ONE boundaries, abandon, and connection reuse", \testSinglePageSearch());
+        addTestCase("paged search cumulative budget stops fetching further pages", \testPagedSearch());
+        addTestCase("LdapPagedSearchIterator cumulative budget across pages and reset()", \testPagedIterator());
+        addTestCase("overall deadline across LDAP_MSG_ONE messages", \testOverallDeadline());
+        addTestCase("extendedOp() boundaries and connection reuse", \testExtendedOp());
+        addTestCase("per-search override and binary attributes", \testOverrideAndBinary());
+
+        set_return_value(main());
+    }
+
+    globalTearDown() {
+        server.stop();
+    }
+
+    private LdapClient makeClient(*hash<auto> opts) {
+        return new LdapClient(server.getUri(), {"binddn": "cn=dummy", "password": "dummy", "timeout": 10s} + opts);
+    }
+
+    testOptionValidation() {
+        LdapClient ldap = makeClient();
+        assertEq(0, ldap.getMaxResponseSize(), "default max_response_size is 0");
+
+        ldap.setMaxResponseSize(4096);
+        assertEq(4096, ldap.getMaxResponseSize());
+        ldap.setMaxResponseSize("8192");
+        assertEq(8192, ldap.getMaxResponseSize());
+        ldap.setMaxResponseSize("  +512  ");
+        assertEq(512, ldap.getMaxResponseSize());
+
+        # copy() preserves max_response_size
+        LdapClient ldap2 = ldap.copy();
+        assertEq(512, ldap2.getMaxResponseSize(), "copy() preserves max_response_size");
+
+        # constructor option
+        LdapClient ldap3 = makeClient({"max_response_size": "1024"});
+        assertEq(1024, ldap3.getMaxResponseSize(), "constructor accepts base-10 string");
+
+        foreach auto bad in (-1, "-5", "", "   ", "12abc", "3.14", "0x10", "99999999999999999999999") {
+            assertThrows("LDAP-OPTION-ERROR", sub () {
+                ldap.setMaxResponseSize(bad);
+            }, NOTHING, sprintf("setMaxResponseSize rejects %y", bad));
+            assertThrows("LDAP-OPTION-ERROR", sub () {
+                makeClient({"max_response_size": bad});
+            }, NOTHING, sprintf("constructor rejects %y", bad));
+        }
+        foreach auto bad in (True, 1.5) {
+            assertThrows("LDAP-OPTION-ERROR", sub () {
+                makeClient({"max_response_size": bad});
+            }, NOTHING, sprintf("constructor rejects non-int/string %y", bad));
+        }
+    }
+
+    testSinglePageSearch() {
+        LdapClient ldap = makeClient();
+
+        # Entry: dn="cn=e1" (5+8=13), attr="cn" (2+8=10), val="0123456789" (10+8=18) -> 41 bytes per entry
+        # 2 entries: 82 bytes total
+        list<hash<auto>> one_answer = ({"entries": ("cn=e1", "cn=e2"), "attribute": "cn", "value": "0123456789", "result": {"code": 0}},);
+
+        ldap.setMaxResponseSize(82);
+        server.answer(one_answer);
+        hash<auto> res = ldap.search({"base": Base, "filter": "(objectClass=*)"});
+        assertEq(2, res.size(), "exact boundary (82 bytes) succeeds");
+
+        ldap.setMaxResponseSize(81);
+        server.resetCounters();
+        server.answer(one_answer);
+        assertThrows("LDAP-RESPONSE-SIZE-ERROR", "max_response_size.*81", sub () {
+            ldap.search({"base": Base, "filter": "(objectClass=*)"});
+        }, NOTHING, "1 byte over boundary (81 bytes) raises LDAP-RESPONSE-SIZE-ERROR");
+
+        # Connection remains usable for next search after LDAP-RESPONSE-SIZE-ERROR + ldap_abandon_ext()
+        ldap.setMaxResponseSize(100);
+        server.answer(({"entries": ("cn=ok",), "attribute": "cn", "value": "yes", "result": {"code": 0}},));
+        hash<auto> ok = ldap.search({"base": Base, "filter": "(objectClass=*)"});
+        assertEq("yes", ok."cn=ok".cn, "connection remains usable after LDAP-RESPONSE-SIZE-ERROR");
+        assertGt(0, server.getAbandonCount(), "ldap_abandon_ext() was sent when LDAP_MSG_ONE hit limit");
+    }
+
+    testPagedSearch() {
+        LdapClient ldap = makeClient({"max_response_size": 50});
+
+        # 3 pages, 1 entry of 41 bytes each (total 123 bytes). Limit 50 fails on page 2 and NEVER requests page 3.
+        server.resetCounters();
+        server.answer((
+            {"entries": ("cn=p1",), "attribute": "cn", "value": "0123456789", "cookie": "c1", "result": {"code": 0}},
+            {"entries": ("cn=p2",), "attribute": "cn", "value": "0123456789", "cookie": "c2", "result": {"code": 0}},
+            {"entries": ("cn=p3",), "attribute": "cn", "value": "0123456789", "cookie": "", "result": {"code": 0}},
+        ));
+        assertThrows("LDAP-RESPONSE-SIZE-ERROR", "max_response_size.*50", sub () {
+            ldap.search({"base": Base, "filter": "(objectClass=*)", "page-size": 1});
+        }, NOTHING, "paged search exceeding 50-byte cumulative budget on page 2 fails");
+        assertEq(2, server.getSearchCount(), "paged search stopped after page 2 without requesting page 3");
+
+        # At exact cumulative boundary (123 bytes), all 3 pages succeed
+        ldap.setMaxResponseSize(123);
+        server.resetCounters();
+        server.answer((
+            {"entries": ("cn=p1",), "attribute": "cn", "value": "0123456789", "cookie": "c1", "result": {"code": 0}},
+            {"entries": ("cn=p2",), "attribute": "cn", "value": "0123456789", "cookie": "c2", "result": {"code": 0}},
+            {"entries": ("cn=p3",), "attribute": "cn", "value": "0123456789", "cookie": "", "result": {"code": 0}},
+        ));
+        hash<auto> all = ldap.search({"base": Base, "filter": "(objectClass=*)", "page-size": 1});
+        assertEq(3, all.size(), "paged search at exact cumulative boundary (123 bytes) returns all 3 entries");
+        assertEq(3, server.getSearchCount());
+    }
+
+    testPagedIterator() {
+        # Cumulative across all pages of one LdapPagedSearchIterator
+        LdapClient ldap = makeClient({"max_response_size": 82});
+
+        # 3 pages of 41 bytes each (123 total): with limit 82, pages 1 & 2 succeed, page 3 fails!
+        server.resetCounters();
+        server.answer((
+            {"entries": ("cn=i1",), "attribute": "cn", "value": "0123456789", "cookie": "c1", "result": {"code": 0}},
+            {"entries": ("cn=i2",), "attribute": "cn", "value": "0123456789", "cookie": "c2", "result": {"code": 0}},
+            {"entries": ("cn=i3",), "attribute": "cn", "value": "0123456789", "cookie": "", "result": {"code": 0}},
+        ));
+        LdapPagedSearchIterator it(ldap, {"base": Base, "filter": "(objectClass=*)", "page-size": 1});
+        assertTrue(it.next(), "iterator page 1 entry");
+        assertEq("cn=i1", it.getValue().dn);
+        assertTrue(it.next(), "iterator page 2 entry");
+        assertEq("cn=i2", it.getValue().dn);
+        assertThrows("LDAP-RESPONSE-SIZE-ERROR", "max_response_size.*82", sub () {
+            it.next();
+        }, NOTHING, "iterator page 3 exceeds cumulative 82-byte limit");
+
+        # reset() resets cumulative budget and exact 123-byte limit succeeds across all 3 pages
+        ldap.setMaxResponseSize(123);
+        server.resetCounters();
+        server.answer((
+            {"entries": ("cn=i1",), "attribute": "cn", "value": "0123456789", "cookie": "c1", "result": {"code": 0}},
+            {"entries": ("cn=i2",), "attribute": "cn", "value": "0123456789", "cookie": "c2", "result": {"code": 0}},
+            {"entries": ("cn=i3",), "attribute": "cn", "value": "0123456789", "cookie": "", "result": {"code": 0}},
+        ));
+        LdapPagedSearchIterator it2(ldap, {"base": Base, "filter": "(objectClass=*)", "page-size": 1});
+        list<string> dns = ();
+        while (it2.next()) {
+            dns += it2.getValue().dn;
+        }
+        assertEq(("cn=i1", "cn=i2", "cn=i3"), dns, "iterator at exact cumulative 123-byte limit reads all 3 pages");
+
+        # Exact limit used up (82 bytes across 2 pages), followed by an empty final page -> succeeds for both
+        # LdapPagedSearchIterator and LdapClient::search() with page-size
+        ldap.setMaxResponseSize(82);
+        list<hash<auto>> empty_tail = (
+            {"entries": ("cn=i1",), "attribute": "cn", "value": "0123456789", "cookie": "c1", "result": {"code": 0}},
+            {"entries": ("cn=i2",), "attribute": "cn", "value": "0123456789", "cookie": "c2", "result": {"code": 0}},
+            {"entries": (), "cookie": "", "result": {"code": 0}},
+        );
+        server.resetCounters();
+        server.answer(empty_tail);
+        LdapPagedSearchIterator it3(ldap, {"base": Base, "filter": "(objectClass=*)", "page-size": 1});
+        list<string> dns3 = ();
+        while (it3.next()) {
+            dns3 += it3.getValue().dn;
+        }
+        assertEq(("cn=i1", "cn=i2"), dns3, "iterator succeeds when exact limit is followed by an empty last page");
+        assertEq(3, server.getSearchCount(), "iterator fetched the empty final page");
+
+        server.resetCounters();
+        server.answer(empty_tail);
+        hash<auto> sh = ldap.search({"base": Base, "filter": "(objectClass=*)", "page-size": 1});
+        assertEq(("cn=i1", "cn=i2"), keys sh, "search(page-size) succeeds when exact limit is followed by an empty last page");
+
+        # Overflowing string in iterator options raises LDAP-OPTION-ERROR (matches client)
+        assertThrows("LDAP-OPTION-ERROR", sub () {
+            new LdapPagedSearchIterator(ldap, {"base": Base, "filter": "(objectClass=*)", "page-size": 1,
+                "max_response_size": "99999999999999999999999"});
+        }, NOTHING, "iterator rejects overflowing max_response_size string");
+    }
+
+    testOverallDeadline() {
+        # Overall deadline across LDAP_MSG_ONE: each entry arrives every 80ms (< 200ms per-message),
+        # but 6 entries take ~480ms (> 200ms overall deadline). Must raise LDAP-ERROR (timeout),
+        # send AbandonRequest, and leave the connection usable afterwards.
+        LdapClient ldap = makeClient({"max_response_size": 10000});
+        server.resetCounters();
+        server.answer(({
+            "entries": ("cn=d1", "cn=d2", "cn=d3", "cn=d4", "cn=d5", "cn=d6"),
+            "attribute": "cn",
+            "value": "v",
+            "entry_delay_ms": 80,
+            "result": {"code": 0},
+        },));
+        assertThrows("LDAP-ERROR", "Timed out", sub () {
+            ldap.search({"base": Base, "filter": "(objectClass=*)"}, 200ms);
+        }, NOTHING, "LDAP_MSG_ONE enforces single overall deadline across entries");
+        # Verify connection remains usable afterwards and AbandonRequest was sent
+        server.answer(({"entries": ("cn=after_to",), "attribute": "cn", "value": "ok", "result": {"code": 0}},));
+        hash<auto> ok = ldap.search({"base": Base, "filter": "(objectClass=*)"}, 5s);
+        assertEq("ok", ok."cn=after_to".cn, "connection remains usable after overall deadline timeout");
+        assertGt(0, server.getAbandonCount(), "AbandonRequest sent on overall deadline timeout");
+    }
+
+    testExtendedOp() {
+        LdapClient ldap = makeClient();
+        string resp_oid = "1.2.3.4"; # 7 + 8 = 15 bytes
+        binary resp_val = binary("0123456789"); # 10 + 8 = 18 bytes -> total 33 bytes
+        list<hash<auto>> ext_ans = ({"result": {"code": 0}, "oid": resp_oid, "value": resp_val},);
+
+        # Exact boundary (33 bytes) succeeds
+        ldap.setMaxResponseSize(33);
+        server.answer(ext_ans);
+        hash<auto> r = ldap.extendedOp(LDAP_EXOP_WHO_AM_I);
+        assertEq(resp_oid, r.oid, "extendedOp exact boundary returns oid");
+        assertEq(resp_val, r.value, "extendedOp exact boundary returns value");
+
+        # 1 byte over (32 bytes) raises LDAP-RESPONSE-SIZE-ERROR
+        ldap.setMaxResponseSize(32);
+        server.answer(ext_ans);
+        assertThrows("LDAP-RESPONSE-SIZE-ERROR", "max_response_size.*32", sub () {
+            ldap.extendedOp(LDAP_EXOP_WHO_AM_I);
+        }, NOTHING, "extendedOp 1 byte over limit raises LDAP-RESPONSE-SIZE-ERROR");
+
+        # Connection remains usable afterwards
+        ldap.setMaxResponseSize(100);
+        server.answer(({"entries": ("cn=after_ext",), "attribute": "cn", "value": "ok", "result": {"code": 0}},));
+        hash<auto> ok = ldap.search({"base": Base, "filter": "(objectClass=*)"});
+        assertEq("ok", ok."cn=after_ext".cn, "connection remains usable after extendedOp LDAP-RESPONSE-SIZE-ERROR");
+    }
+
+    testOverrideAndBinary() {
+        # Client default 50, per-search override 0 (unlimited) succeeds on 96-byte binary result
+        LdapClient ldap = makeClient({"max_response_size": 50});
+        list<hash<auto>> ans = ({"entries": ("cn=b1", "cn=b2"), "attribute": "jpegPhoto", "value": "0123456789", "result": {"code": 0}},);
+
+        # dn=5+8=13, attr="jpegPhoto"=9+8=17, val=10+8=18 -> 48 bytes per entry, 96 bytes total
+        server.answer(ans);
+        hash<auto> res = ldap.search({"base": Base, "filter": "(objectClass=*)", "max_response_size": 0});
+        assertEq(2, res.size(), "per-search max_response_size=0 disables client limit");
+        assertEq(Type::Binary, res."cn=b1".jpegPhoto.type(), "jpegPhoto returned as binary");
+
+        server.answer(ans);
+        assertThrows("LDAP-RESPONSE-SIZE-ERROR", "max_response_size.*95", sub () {
+            ldap.search({"base": Base, "filter": "(objectClass=*)", "max_response_size": 95});
+        }, NOTHING, "per-search override 95 fails on 96-byte binary result");
+
+        assertThrows("LDAP-OPTION-ERROR", sub () {
+            ldap.search({"base": Base, "filter": "(objectClass=*)", "max_response_size": -10});
+        }, NOTHING, "per-search invalid max_response_size rejected");
+    }
+}
+
+#! Minimal BER LDAP mock server (adapted from SearchResult.qtest)
+class MockLdapServer {
+    private {
+        Socket listener();
+        int port;
+        Mutex m();
+        bool stopped = False;
+        Counter threads();
+        list<hash<auto>> answers = ();
+        int search_count = 0;
+        int abandon_count = 0;
+
+        const Integer = 0x02;
+        const OctetString = 0x04;
+        const Enumerated = 0x0a;
+        const Sequence = 0x30;
+        const SetOf = 0x31;
+        const BindRequest = 0x60;
+        const BindResponse = 0x61;
+        const SearchRequest = 0x63;
+        const SearchEntry = 0x64;
+        const SearchDone = 0x65;
+        const AbandonRequest = 0x50;
+        const ExtendedRequest = 0x77;
+        const ExtendedResponse = 0x78;
+        const Controls = 0xa0;
+        const ExtRespOid = 0x8a;
+        const ExtRespVal = 0x8b;
+    }
+
+    constructor() {
+        listener.bind("127.0.0.1:0", True);
+        listener.listen();
+        port = listener.getSocketInfo().port;
+        threads.inc();
+        background run();
+    }
+
+    string getUri() {
+        return sprintf("ldap://127.0.0.1:%d", port);
+    }
+
+    answer(list<hash<auto>> a) {
+        AutoLock al(m);
+        answers = a;
+    }
+
+    resetCounters() {
+        AutoLock al(m);
+        search_count = 0;
+        abandon_count = 0;
+    }
+
+    int getSearchCount() {
+        AutoLock al(m);
+        return search_count;
+    }
+
+    int getAbandonCount() {
+        AutoLock al(m);
+        return abandon_count;
+    }
+
+    stop() {
+        {
+            AutoLock al(m);
+            if (stopped) {
+                return;
+            }
+            stopped = True;
+        }
+        Socket s();
+        s.connectINET("127.0.0.1", port);
+        threads.waitForZero();
+        listener.close();
+    }
+
+    private run() {
+        on_exit threads.dec();
+        while (True) {
+            Socket s = listener.accept();
+            {
+                AutoLock al(m);
+                if (stopped) {
+                    return;
+                }
+            }
+            background serve(s);
+        }
+    }
+
+    private serve(Socket s) {
+        try {
+            while (True) {
+                binary request = MockLdapServer::read(s);
+                int pos = 0;
+                hash<auto> id = MockLdapServer::next(request, \pos);
+                hash<auto> op = MockLdapServer::next(request, \pos);
+                switch (op.tag) {
+                    case BindRequest:
+                        MockLdapServer::send(s, id.value, MockLdapServer::result(BindResponse, {"code": 0}));
+                        break;
+                    case SearchRequest:
+                        search(s, id.value);
+                        break;
+                    case ExtendedRequest:
+                        extendedOp(s, id.value);
+                        break;
+                    case AbandonRequest: {
+                        AutoLock al(m);
+                        ++abandon_count;
+                        break;
+                    }
+                    default:
+                        return;
+                }
+            }
+        } catch (hash<ExceptionInfo> ex) {
+            if (ex.err !~ /^SOCKET-/) {
+                rethrow;
+            }
+        }
+    }
+
+    private search(Socket s, binary id) {
+        hash<auto> a = {"result": {"code": 0}};
+        {
+            AutoLock al(m);
+            ++search_count;
+            if (answers) {
+                a = shift answers;
+            }
+        }
+        foreach string dn in (a.entries) {
+            if (a.entry_delay_ms) {
+                usleep(a.entry_delay_ms * 1000);
+            }
+            MockLdapServer::send(s, id, MockLdapServer::ber(SearchEntry, MockLdapServer::str(dn)
+                + MockLdapServer::ber(Sequence, MockLdapServer::ber(Sequence, MockLdapServer::str(a.attribute ?? "cn")
+                    + MockLdapServer::ber(SetOf, MockLdapServer::str(a.value ?? "value"))))));
+        }
+        *binary answer_controls;
+        if (exists a.cookie) {
+            answer_controls = MockLdapServer::ber(Controls, MockLdapServer::ber(Sequence,
+                MockLdapServer::str(LDAP_CONTROL_PAGEDRESULTS) + MockLdapServer::ber(OctetString,
+                    MockLdapServer::ber(Sequence, MockLdapServer::ber(Integer, <00>)
+                        + MockLdapServer::str(a.cookie)))));
+        }
+        MockLdapServer::send(s, id, MockLdapServer::result(SearchDone, a.result), answer_controls);
+    }
+
+    private extendedOp(Socket s, binary id) {
+        hash<auto> a = {"result": {"code": 0}};
+        {
+            AutoLock al(m);
+            if (answers) {
+                a = shift answers;
+            }
+        }
+        binary rv = MockLdapServer::ber(Enumerated, MockLdapServer::byte(a.result.code))
+            + MockLdapServer::str(a.result.matched ?? "")
+            + MockLdapServer::str(a.result.text ?? "");
+        if (exists a.oid) {
+            rv += MockLdapServer::ber(ExtRespOid, binary(a.oid));
+        }
+        if (exists a.value) {
+            rv += MockLdapServer::ber(ExtRespVal, a.value);
+        }
+        MockLdapServer::send(s, id, MockLdapServer::ber(ExtendedResponse, rv));
+    }
+
+    private static binary result(int tag, hash<auto> r) {
+        binary rv = MockLdapServer::ber(Enumerated, MockLdapServer::byte(r.code)) + MockLdapServer::str(r.matched ?? "")
+            + MockLdapServer::str(r.text ?? "");
+        return MockLdapServer::ber(tag, rv);
+    }
+
+    private static send(Socket s, binary id, binary op, *binary controls) {
+        s.send(MockLdapServer::ber(Sequence, MockLdapServer::ber(Integer, id) + op + (controls ?? binary())));
+    }
+
+    private static binary byte(int i) {
+        return parse_hex_string(sprintf("%02x", i));
+    }
+
+    private static binary str(string s) {
+        return MockLdapServer::ber(OctetString, binary(s));
+    }
+
+    private static binary ber(int tag, binary value) {
+        int size = value.size();
+        return MockLdapServer::byte(tag)
+            + (size < 0x80 ? MockLdapServer::byte(size) : <82> + parse_hex_string(sprintf("%04x", size))) + value;
+    }
+
+    private static binary read(Socket s) {
+        s.recvBinary(1);
+        int size = s.recvu1();
+        if (size & 0x80) {
+            int bytes = size & 0x7f;
+            size = 0;
+            while (bytes--) {
+                size = (size << 8) + s.recvu1();
+            }
+        }
+        return s.recvBinary(size);
+    }
+
+    private static hash<auto> next(binary b, reference<int> pos) {
+        int tag = b[pos++];
+        int size = b[pos++];
+        if (size & 0x80) {
+            int bytes = size & 0x7f;
+            size = 0;
+            while (bytes--) {
+                size = (size << 8) + b[pos++];
+            }
+        }
+        on_exit pos += size;
+        return {"tag": tag, "value": size ? b.substr(pos, size) : binary()};
+    }
+}
