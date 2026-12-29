@@ -34,6 +34,7 @@
 
 #include <climits>
 #include <memory>
+#include <chrono>
 #include <set>
 #include <vector>
 
@@ -704,6 +705,8 @@ protected:
     int prot;
     // ldap default timeout in ms
     int timeout_ms;
+    // maximum response size in bytes (0 = unlimited)
+    int64 max_response_size;
     // boolean flags
     bool tls : 1,        // issue a STARTTLS command if the session is not already secure
         no_referrals : 1, // do not follow referrals
@@ -1117,7 +1120,82 @@ protected:
     }
 
 public:
-    DLLLOCAL QoreLdapClient(const QoreStringNode* uristr, const QoreHashNode* opth, ExceptionSink* xsink) : ldp(0), uri(0), bh(0), prot(QORE_LDAP_DEFAULT_PROTOCOL), timeout_ms(QORE_LDAP_DEFAULT_TIMEOUT_MS), tls(false), no_referrals(false), all_binary(false) {
+    DLLLOCAL static int parseMaxResponseSize(QoreValue val, int64& out, ExceptionSink* xsink) {
+        qore_type_t t = val.getType();
+        if (t == NT_INT) {
+            int64 v = val.getAsBigInt();
+            if (v < 0) {
+                xsink->raiseException("LDAP-OPTION-ERROR",
+                    "'max_response_size' must be a non-negative integer (got " QLLD ")", v);
+                return -1;
+            }
+            out = v;
+            return 0;
+        }
+        if (t == NT_STRING) {
+            const QoreStringNode* s = val.get<const QoreStringNode>();
+            const char* p = s->c_str();
+            const char* end = p + s->size();
+            while (p < end && isspace(static_cast<unsigned char>(*p))) {
+                ++p;
+            }
+            while (end > p && isspace(static_cast<unsigned char>(*(end - 1)))) {
+                --end;
+            }
+            if (p == end) {
+                xsink->raiseException("LDAP-OPTION-ERROR",
+                    "'max_response_size' must be a non-negative integer");
+                return -1;
+            }
+            if (*p == '+') {
+                ++p;
+            }
+            if (p == end) {
+                xsink->raiseException("LDAP-OPTION-ERROR",
+                    "'max_response_size' must be a non-negative integer");
+                return -1;
+            }
+            uint64_t acc = 0;
+            const uint64_t max_i64 = static_cast<uint64_t>(LLONG_MAX);
+            for (; p < end; ++p) {
+                unsigned char ch = static_cast<unsigned char>(*p);
+                if (ch < '0' || ch > '9') {
+                    xsink->raiseException("LDAP-OPTION-ERROR",
+                        "'max_response_size' must be a non-negative base-10 integer");
+                    return -1;
+                }
+                uint64_t d = static_cast<uint64_t>(ch - '0');
+                if (acc > (max_i64 - d) / 10) {
+                    xsink->raiseException("LDAP-OPTION-ERROR",
+                        "'max_response_size' integer value overflows 64-bit signed integer");
+                    return -1;
+                }
+                acc = acc * 10 + d;
+            }
+            out = static_cast<int64>(acc);
+            return 0;
+        }
+        xsink->raiseException("LDAP-OPTION-ERROR",
+            "'max_response_size' must be a non-negative integer (got type '%s')", val.getTypeName());
+        return -1;
+    }
+
+    DLLLOCAL static int accountResponseBytes(size_t& used, size_t bytes, int64 limit, ExceptionSink* xsink) {
+        if (limit <= 0) {
+            return 0;
+        }
+        size_t ulimit = static_cast<size_t>(limit);
+        if (used >= ulimit || bytes > ulimit - used) {
+            xsink->raiseException("LDAP-RESPONSE-SIZE-ERROR",
+                "LDAP response size exceeded the configured max_response_size limit of " QLLD " bytes",
+                limit);
+            return -1;
+        }
+        used += bytes;
+        return 0;
+    }
+
+    DLLLOCAL QoreLdapClient(const QoreStringNode* uristr, const QoreHashNode* opth, ExceptionSink* xsink) : ldp(0), uri(0), bh(0), prot(QORE_LDAP_DEFAULT_PROTOCOL), timeout_ms(QORE_LDAP_DEFAULT_TIMEOUT_MS), max_response_size(0), tls(false), no_referrals(false), all_binary(false) {
         if (opth) {
             QoreValue p = opth->getKeyValue("protocol");
             int i = p.getAsBigInt();
@@ -1128,6 +1206,13 @@ public:
             i = getMsZeroInt(opth->getKeyValue("timeout"));
             if (i) {
                 timeout_ms = i;
+            }
+
+            QoreValue mrs = opth->getKeyValue("max_response_size");
+            if (!mrs.isNullOrNothing()) {
+                if (parseMaxResponseSize(mrs, max_response_size, xsink)) {
+                    return;
+                }
             }
 
             p = opth->getKeyValue("no-referrals");
@@ -1170,8 +1255,9 @@ public:
         }
     }
 
-    DLLLOCAL QoreLdapClient(const QoreLdapClient& old, ExceptionSink* xsink) : ldp(0), uri(0), bh(0), prot(old.prot), timeout_ms(old.timeout_ms), tls(old.tls), no_referrals(old.no_referrals), all_binary(old.all_binary), binary_attrs(old.binary_attrs) {
+    DLLLOCAL QoreLdapClient(const QoreLdapClient& old, ExceptionSink* xsink) : ldp(0), uri(0), bh(0), prot(old.prot), timeout_ms(old.timeout_ms), max_response_size(0), tls(old.tls), no_referrals(old.no_referrals), all_binary(old.all_binary), binary_attrs(old.binary_attrs) {
         AutoLocker al(old.m);
+        max_response_size = old.max_response_size;
         if (old.checkValidIntern("copy", xsink))
             return;
 
@@ -1412,7 +1498,191 @@ public:
         return 0;
     }
 
-    DLLLOCAL QoreHashNode* search(ExceptionSink* xsink, const QoreStringNode* base, int scope, const QoreStringNode* filter, const QoreListNode* attrl = 0, bool attrsonly = false, int my_timeout_ms = 0, const QoreListNode* server_controls = nullptr, const strset_t* search_binary = nullptr) {
+    DLLLOCAL int setMaxResponseSize(QoreValue val, ExceptionSink* xsink) {
+        int64 limit = 0;
+        if (parseMaxResponseSize(val, limit, xsink)) {
+            return -1;
+        }
+        AutoLocker al(m);
+        max_response_size = limit;
+        return 0;
+    }
+
+    DLLLOCAL int64 getMaxResponseSize() const {
+        AutoLocker al(m);
+        return max_response_size;
+    }
+
+    // Helper: extract one LDAP entry message and append to hash h
+    DLLLOCAL void extractSingleEntry(QoreHashNode* h, LDAPMessage* e, int& entry_index, size_t& response_bytes,
+            int64 limit, ExceptionSink* xsink, const strset_t* search_binary = nullptr) {
+        char* p = ldap_get_dn(ldp, e);
+        QoreStringMaker fallback_key("<entry-%d>", entry_index);
+        const char* dn_key = p ? p : fallback_key.c_str();
+        size_t dn_len = p ? strlen(p) : fallback_key.size();
+
+        if (accountResponseBytes(response_bytes, dn_len + 8, limit, xsink)) {
+            if (p) {
+                ldap_memfree(p);
+            }
+            return;
+        }
+
+        ReferenceHolder<QoreHashNode> he(new QoreHashNode, xsink);
+
+        BerElement* ber = nullptr;
+        char* attr = ldap_first_attribute(ldp, e, &ber);
+        for (; attr; attr = ldap_next_attribute(ldp, e, ber)) {
+            if (accountResponseBytes(response_bytes, strlen(attr) + 8, limit, xsink)) {
+                ldap_memfree(attr);
+                if (ber) {
+                    ber_free(ber, 0);
+                }
+                if (p) {
+                    ldap_memfree(p);
+                }
+                return;
+            }
+
+            struct berval** vals;
+            ReferenceHolder<> aval(xsink);
+            QoreListNode* al = 0;
+            if ((vals = ldap_get_values_len(ldp, e, attr))) {
+                bool is_binary = isBinaryAttribute(attr, search_binary);
+                for (unsigned j = 0; vals[j]; ++j) {
+                    if (accountResponseBytes(response_bytes, vals[j]->bv_len + 8, limit, xsink)) {
+                        ber_bvecfree(vals);
+                        ldap_memfree(attr);
+                        if (ber) {
+                            ber_free(ber, 0);
+                        }
+                        if (p) {
+                            ldap_memfree(p);
+                        }
+                        return;
+                    }
+                    AbstractQoreNode* val_node;
+                    if (is_binary) {
+                        BinaryNode* bn = new BinaryNode;
+                        bn->append(vals[j]->bv_val, vals[j]->bv_len);
+                        val_node = bn;
+                    } else {
+                        val_node = new QoreStringNode(vals[j]->bv_val, vals[j]->bv_len, QCS_UTF8);
+                    }
+                    if (!j) {
+                        aval = val_node;
+                    } else {
+                        if (j == 1) {
+                            al = new QoreListNode(autoTypeInfo);
+                            al->push(aval.release(), xsink);
+                            aval = al;
+                        }
+                        al->push(val_node, xsink);
+                    }
+                }
+                ber_bvecfree(vals);
+            }
+            he->setKeyValue(attr, aval.release(), 0);
+            ldap_memfree(attr);
+        }
+        if (ber) {
+            ber_free(ber, 0);
+        }
+
+        h->setKeyValue(dn_key, he.release(), 0);
+        if (p) {
+            ldap_memfree(p);
+        }
+        ++entry_index;
+    }
+
+    // Helper: read search results for one ldap_search_ext() msgid.
+    // When effective_limit == 0, uses LDAP_MSG_ALL (exact legacy path).
+    // When effective_limit > 0, reads message by message (LDAP_MSG_ONE) under a single overall deadline,
+    // accounting each entry as it arrives and calling ldap_abandon_ext() if the limit is exceeded.
+    DLLLOCAL int readSearchResults(int msgid, int my_timeout_ms, QoreHashNode* h, int& entry_index,
+            size_t& response_bytes, int64 effective_limit, ExceptionSink* xsink,
+            const strset_t* search_binary = nullptr, LDAPControl*** resp_ctrls = nullptr) {
+        if (effective_limit <= 0) {
+            LDAPMessage* res = nullptr;
+            TimeoutHelper timeout(my_timeout_ms);
+            if (checkLdapResult("search", "ldap_search_ext", msgid, ldap_result(ldp, msgid, LDAP_MSG_ALL,
+                    my_timeout_ms ? &timeout : nullptr, &res), res, xsink)) {
+                assert(!res);
+                return -1;
+            }
+            ON_BLOCK_EXIT(ldap_msgfree, res);
+            if (checkSearchResult(res, xsink, resp_ctrls)) {
+                if (resp_ctrls && *resp_ctrls) {
+                    ldap_controls_free(*resp_ctrls);
+                    *resp_ctrls = nullptr;
+                }
+                return -1;
+            }
+            for (LDAPMessage* e = ldap_first_entry(ldp, res); e; e = ldap_next_entry(ldp, e)) {
+                extractSingleEntry(h, e, entry_index, response_bytes, 0, xsink, search_binary);
+                if (*xsink) {
+                    return -1;
+                }
+            }
+            return 0;
+        }
+
+        // effective_limit > 0: stream message by message with a single overall deadline
+        const bool has_timeout = my_timeout_ms > 0;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(my_timeout_ms);
+
+        while (true) {
+            if (qore_check_cancel(xsink)) {
+                ldap_abandon_ext(ldp, msgid, nullptr, nullptr);
+                return -1;
+            }
+
+            TimeoutHelper remaining_tv(0);
+            struct timeval* tv_ptr = nullptr;
+            if (has_timeout) {
+                auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    ldap_abandon_ext(ldp, msgid, nullptr, nullptr);
+                    doLdapError("search", "ldap_search_ext", LDAP_TIMEOUT, xsink);
+                    return -1;
+                }
+                auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                if (rem_ms <= 0) {
+                    rem_ms = 1;
+                }
+                remaining_tv = static_cast<int>(rem_ms);
+                tv_ptr = &remaining_tv;
+            }
+
+            LDAPMessage* msg = nullptr;
+            int rc = ldap_result(ldp, msgid, LDAP_MSG_ONE, tv_ptr, &msg);
+            if (checkLdapResult("search", "ldap_search_ext", msgid, rc, msg, xsink)) {
+                assert(!msg);
+                return -1;
+            }
+
+            ON_BLOCK_EXIT(ldap_msgfree, msg);
+            if (rc == LDAP_RES_SEARCH_ENTRY) {
+                extractSingleEntry(h, msg, entry_index, response_bytes, effective_limit, xsink, search_binary);
+                if (*xsink) {
+                    ldap_abandon_ext(ldp, msgid, nullptr, nullptr);
+                    return -1;
+                }
+            } else if (rc == LDAP_RES_SEARCH_RESULT) {
+                if (checkSearchResult(msg, xsink, resp_ctrls)) {
+                    if (resp_ctrls && *resp_ctrls) {
+                        ldap_controls_free(*resp_ctrls);
+                        *resp_ctrls = nullptr;
+                    }
+                    return -1;
+                }
+                return 0;
+            }
+        }
+    }
+
+    DLLLOCAL QoreHashNode* search(ExceptionSink* xsink, const QoreStringNode* base, int scope, const QoreStringNode* filter, const QoreListNode* attrl = 0, bool attrsonly = false, int my_timeout_ms = 0, const QoreListNode* server_controls = nullptr, const strset_t* search_binary = nullptr, int64 override_limit = -1) {
         // convert strings to UTF-8 if necessary
         QoreStringValueHelper bstr(base, QCS_UTF8, xsink);
         if (*xsink)
@@ -1440,83 +1710,18 @@ public:
         if (qore_check_cancel(xsink))
             return 0;
 
+        int64 effective_limit = override_limit >= 0 ? override_limit : max_response_size;
+
         int msgid;
         if (checkLdapError("search", "ldap_search_ext", ldap_search_ext(ldp, bstr->getBuffer(), scope, fstr->empty() ? 0 : fstr->getBuffer(), *attrs, (int)attrsonly, sctrls, 0, 0, 0, &msgid), xsink))
             return 0;
 
-        LDAPMessage* res = 0;
-        TimeoutHelper timeout(my_timeout_ms);
-
-        if (checkLdapResult("search", "ldap_search_ext", msgid, ldap_result(ldp, msgid, LDAP_MSG_ALL, my_timeout_ms ? &timeout : 0, &res), res, xsink)) {
-            assert(!res);
-            return 0;
-        }
-
-        ON_BLOCK_EXIT(ldap_msgfree, res);
-
-        if (checkSearchResult(res, xsink)) {
-            return 0;
-        }
-
         ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
-
-        //printd(5, "LdapClient::search() results: %d entries: %d\n", ldap_count_messages(ldp, res), ldap_count_entries(ldp, res));
-
-        LDAPMessage* e = ldap_first_entry(ldp, res);
-        for (int i = 0; e; ++i, e = ldap_next_entry(ldp, e)) {
-            ReferenceHolder<QoreHashNode> he(new QoreHashNode, xsink);
-
-            BerElement* ber;
-            char* attr = ldap_first_attribute(ldp, e, &ber);
-            for (; attr; attr = ldap_next_attribute(ldp, e, ber)) {
-                struct berval** vals;
-
-                ReferenceHolder<> aval(xsink);
-                QoreListNode* al = 0;
-                if ((vals = ldap_get_values_len(ldp, e, attr))) {
-                    bool is_binary = isBinaryAttribute(attr, search_binary);
-                    for (unsigned i = 0; vals[i]; ++i) {
-                        AbstractQoreNode* val_node;
-                        if (is_binary) {
-                            BinaryNode* bn = new BinaryNode;
-                            bn->append(vals[i]->bv_val, vals[i]->bv_len);
-                            val_node = bn;
-                        } else {
-                            val_node = new QoreStringNode(vals[i]->bv_val, vals[i]->bv_len, QCS_UTF8);
-                        }
-                        if (!i) {
-                            aval = val_node;
-                        } else {
-                            if (i == 1) {
-                                al = new QoreListNode(autoTypeInfo);
-                                al->push(aval.release(), xsink);
-                                aval = al;
-                            }
-                            al->push(val_node, xsink);
-                        }
-                    }
-
-                    ber_bvecfree(vals);
-                }
-
-                he->setKeyValue(attr, aval.release(), 0);
-                ldap_memfree(attr);
-            }
-            if (ber) {
-                ber_free(ber, 0);
-            }
-
-            char* p = ldap_get_dn(ldp, e);
-            if (p) {
-                h->setKeyValue(p, he.release(), 0);
-                ldap_memfree(p);
-            } else {
-                // use a generated key if DN cannot be retrieved
-                QoreStringMaker key("<entry-%d>", i);
-                h->setKeyValue(key.c_str(), he.release(), 0);
-            }
+        int entry_index = 0;
+        size_t response_bytes = 0;
+        if (readSearchResults(msgid, my_timeout_ms, *h, entry_index, response_bytes, effective_limit, xsink, search_binary)) {
+            return nullptr;
         }
-
         return h.release();
     }
 
@@ -1580,7 +1785,7 @@ public:
         @param next_cookie set if \a page_cookie is not nullptr: the cookie for the next page; empty after the last one
     */
     DLLLOCAL QoreHashNode* searchPaged(ExceptionSink* xsink, const QoreStringNode* base, int scope, const QoreStringNode* filter, const QoreListNode* attrl = 0, bool attrsonly = false, int page_size = 500, int my_timeout_ms = 0, const QoreListNode* extra_controls = nullptr, const strset_t* search_binary = nullptr,
-            const BinaryNode* page_cookie = nullptr, SimpleRefHolder<BinaryNode>* next_cookie = nullptr) {
+            const BinaryNode* page_cookie = nullptr, SimpleRefHolder<BinaryNode>* next_cookie = nullptr, int64 override_limit = -1) {
         // convert strings to UTF-8 if necessary
         QoreStringValueHelper bstr(base, QCS_UTF8, xsink);
         if (*xsink) {
@@ -1610,6 +1815,8 @@ public:
 
         ReferenceHolder<QoreHashNode> h(new QoreHashNode, xsink);
         int entry_index = 0;
+        size_t response_bytes = 0;
+        int64 effective_limit = override_limit >= 0 ? override_limit : max_response_size;
         struct berval cookie = {0, nullptr};
         if (page_cookie && page_cookie->size()) {
             struct berval bv = {page_cookie->size(),
@@ -1669,17 +1876,6 @@ public:
                 return nullptr;
             }
 
-            LDAPMessage* res = nullptr;
-            TimeoutHelper timeout(my_timeout_ms);
-            if (checkLdapResult("search", "ldap_search_ext", msgid, ldap_result(ldp, msgid, LDAP_MSG_ALL,
-                    my_timeout_ms ? &timeout : nullptr, &res), res, xsink)) {
-                if (cookie.bv_val) {
-                    ber_memfree(cookie.bv_val);
-                }
-                assert(!res);
-                return nullptr;
-            }
-
             // free old cookie
             if (cookie.bv_val) {
                 ber_memfree(cookie.bv_val);
@@ -1687,19 +1883,11 @@ public:
                 cookie.bv_len = 0;
             }
 
-            ON_BLOCK_EXIT(ldap_msgfree, res);
-
-            // check the result of this page, and get the response controls with the new cookie
             LDAPControl** resp_ctrls = nullptr;
-            if (checkSearchResult(res, xsink, &resp_ctrls)) {
-                if (resp_ctrls) {
-                    ldap_controls_free(resp_ctrls);
-                }
+            if (readSearchResults(msgid, my_timeout_ms, *h, entry_index, response_bytes, effective_limit, xsink,
+                    search_binary, &resp_ctrls)) {
                 return nullptr;
             }
-
-            // extract entries from this page
-            extractSearchEntries(*h, res, entry_index, xsink, search_binary);
 
             if (resp_ctrls) {
                 for (int i = 0; resp_ctrls[i]; ++i) {
@@ -2056,6 +2244,22 @@ public:
         }
 
         // build result hash
+        size_t ext_bytes = 0;
+        if (retoid && accountResponseBytes(ext_bytes, strlen(retoid) + 8, max_response_size, xsink)) {
+            ldap_memfree(retoid);
+            if (retdata) {
+                ber_bvfree(retdata);
+            }
+            return nullptr;
+        }
+        if (retdata && retdata->bv_len > 0 && accountResponseBytes(ext_bytes, retdata->bv_len + 8, max_response_size, xsink)) {
+            if (retoid) {
+                ldap_memfree(retoid);
+            }
+            ber_bvfree(retdata);
+            return nullptr;
+        }
+
         ReferenceHolder<QoreHashNode> h(new QoreHashNode(autoTypeInfo), xsink);
         if (retoid) {
             h->setKeyValue("oid", new QoreStringNode(retoid), xsink);

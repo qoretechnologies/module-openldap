@@ -57,6 +57,14 @@
 
     @subsection openldap_rel201_features New Features
 
+    - Added the \c "max_response_size" option to @ref OpenLdap::LdapClient::constructor() "LdapClient::constructor()",
+      @ref OpenLdap::LdapClient::search() "LdapClient::search()", and @ref LdapPagedSearchIterator, along with
+      @ref OpenLdap::LdapClient::setMaxResponseSize() "LdapClient::setMaxResponseSize()" and
+      @ref OpenLdap::LdapClient::getMaxResponseSize() "LdapClient::getMaxResponseSize()", raising
+      \c LDAP-RESPONSE-SIZE-ERROR when exceeded
+    - When \c "max_response_size" is set, searches stream entries via \c LDAP_MSG_ONE under one overall deadline and
+      abandon via \c ldap_abandon_ext() if the limit is exceeded; paged searches, paged iterators, and
+      @ref OpenLdap::LdapClient::extendedOp() "LdapClient::extendedOp()" enforce the limit cumulatively
     - Added the constants @ref OpenLdap::LDAP_NO_SUCH_OBJECT "LDAP_NO_SUCH_OBJECT",
       @ref OpenLdap::LDAP_BUSY "LDAP_BUSY", and @ref OpenLdap::LDAP_UNAVAILABLE "LDAP_UNAVAILABLE"; see
       @ref ldap_result_constants
