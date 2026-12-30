@@ -1,0 +1,906 @@
+#!/usr/bin/env qore
+# -*- mode: qore; indent-tabs-mode: nil -*-
+# Copyright (C) 2026 Qore Technologies, s.r.o.
+
+%modern
+%no-child-restrictions
+%prepend-module-path "${SCRIPT_DIR}/../build"
+%requires QUnit
+%requires FsUtil
+%requires openldap
+
+%exec-class OpenldapSandboxDefaultsTest
+
+class OpenldapSandboxDefaultsTest inherits QUnit::Test {
+    public {
+        const Source = "%modern
+nothing sub open_uri(string uri) {
+    LdapClient c(uri);
+}
+
+nothing sub do_sasl(int port, string mech) {
+    LdapClient c(sprintf('ldap://127.0.0.1:%d', port), {'timeout': 2s});
+    c.saslBind({'mechanism': mech});
+}
+
+bool sub check_lent(LdapClient c) {
+    return c.isSecure();
+}
+";
+    }
+
+    constructor() : Test("OpenldapSandboxDefaultsTest", "1.0", \ARGV) {
+        addTestCase("sandboxed callers cannot use empty uri or GSSAPI/EXTERNAL saslBind", \sandboxRefusedTest());
+        addTestCase("sandboxed ldaps session does not offer process LDAPTLS_CERT/LDAPTLS_KEY", \processClientCertTest());
+        addTestCase("plain ldap:// ignores missing LDAPTLS_CACERT while ldaps:// refuses it", \missingCaCertTest());
+        addTestCase("sandboxed STARTTLS and referral sessions do not offer process LDAPTLS_CERT/LDAPTLS_KEY",
+            \startTlsAndReferralClientCertTest());
+        addTestCase("global CRL setting still applies to sandboxed TLS sessions", \globalCrlTest());
+        addTestCase("host code and PO_NO_* alone without SandboxManager are unchanged", \hostAndParseOptionsOnlyTest());
+        addTestCase("host client lent to sandbox keeps host session", \lentClientTest());
+        set_return_value(main());
+    }
+
+    private static binary berLen(int len) {
+        if (len < 128) {
+            return chr(len).toBinary();
+        }
+        binary b = binary();
+        while (len > 0) {
+            b = chr(len & 0xff).toBinary() + b;
+            len >>= 8;
+        }
+        return chr(0x80 | b.size()).toBinary() + b;
+    }
+
+    private static binary ber(int tag, binary content) {
+        return chr(tag).toBinary() + berLen(content.size()) + content;
+    }
+
+    private static binary readBerMessage(Socket s, timeout to = 5s) {
+        binary hdr = s.recvBinary(2, to);
+        int len = hdr[1];
+        if (len & 0x80) {
+            int n = len & 0x7f;
+            binary lb = s.recvBinary(n, to);
+            len = 0;
+            for (int i = 0; i < n; ++i) {
+                len = (len << 8) | lb[i];
+            }
+        }
+        return s.recvBinary(len, to);
+    }
+
+    private static string getPrependLine() {
+        string buildDir = get_script_dir() + "/../build";
+        return is_dir(buildDir) ? sprintf("%%prepend-module-path %y\n", realpath(buildDir)) : "";
+    }
+
+    private Program makeProgram(string kind) {
+        int po = PO_NEW_STYLE;
+        if (kind == "po-only") {
+            po |= PO_NO_EXTERNAL_INFO | PO_NO_FILESYSTEM;
+        }
+        Program p(po);
+        p.loadModule("openldap");
+        p.parse(Source, "openldap-sb-" + kind);
+        if (kind == "sandboxed") {
+            SandboxManager sm();
+            sm.setNetworkDefaultPolicy(True);
+            sm.setFilesystemDefaultPolicy(True);
+            p.setSandboxManager(sm);
+        }
+        return p;
+    }
+
+    sandboxRefusedTest() {
+        Program p = makeProgram("sandboxed");
+        assertThrows("LDAP-OPTION-ERROR", "uri", \p.callFunction(), ("open_uri", ""));
+
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        on_exit srv.close();
+        int port = srv.getSocketInfo().port;
+
+        Counter done(1);
+        background sub () {
+            on_exit done.dec();
+            for (int i = 0; i < 4; ++i) {
+                try {
+                    Socket peer = srv.accept(5s);
+                    on_exit peer.close();
+                    peer.recvBinary(1, 2s);
+                    peer.send(<300c02010165070a010004000400>, 2s);
+                    try { peer.recvBinary(1, 2s); } catch () {}
+                } catch () {
+                    break;
+                }
+            }
+        }();
+
+        foreach string mech in (("GSSAPI", "gssapi", "EXTERNAL", "PLAIN GSSAPI")) {
+            assertThrows("LDAP-SASL-BIND-ERROR", "mechanism", \p.callFunction(), ("do_sasl", port, mech));
+        }
+        srv.close();
+        done.waitForZero(5s);
+    }
+
+    processClientCertTest() {
+        int opensslRc;
+        backquote("command -v openssl", \opensslRc);
+        if (opensslRc != 0) {
+            testSkip("openssl CLI not available");
+        }
+
+        TmpDir td("openldap-tls-");
+        string caKey = td.path + "/ca.key";
+        string caCert = td.path + "/ca.crt";
+        string srvKey = td.path + "/srv.key";
+        string srvCsr = td.path + "/srv.csr";
+        string srvCert = td.path + "/srv.crt";
+        string srvExt = td.path + "/srv.ext";
+        string cliKey = td.path + "/cli.key";
+        string cliCsr = td.path + "/cli.csr";
+        string cliCert = td.path + "/cli.crt";
+
+        {
+            File f();
+            f.open2(srvExt, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("subjectAltName=IP:127.0.0.1\n");
+        }
+
+        int rc;
+        backquote(sprintf("openssl req -x509 -newkey rsa:2048 -nodes -keyout %y -out %y -days 1 "
+            "-subj '/CN=Test LDAP CA' -addext 'basicConstraints=critical,CA:TRUE' 2>&1", caKey, caCert), \rc);
+        assertEq(0, rc, "generated test CA");
+        backquote(sprintf("openssl req -newkey rsa:2048 -nodes -keyout %y -out %y -subj '/CN=127.0.0.1' 2>&1 && "
+            "openssl x509 -req -in %y -CA %y -CAkey %y -CAcreateserial -out %y -days 1 -extfile %y 2>&1",
+            srvKey, srvCsr, srvCsr, caCert, caKey, srvCert, srvExt), \rc);
+        assertEq(0, rc, "generated server cert");
+        backquote(sprintf("openssl req -newkey rsa:2048 -nodes -keyout %y -out %y -subj '/CN=invented-client' 2>&1 && "
+            "openssl x509 -req -in %y -CA %y -CAkey %y -CAcreateserial -out %y -days 1 2>&1",
+            cliKey, cliCsr, cliCsr, caCert, caKey, cliCert), \rc);
+        assertEq(0, rc, "generated invented client cert");
+
+        # Helper: start a local ldaps:// listener requesting a client certificate (SSL_VERIFY_PEER),
+        # run a child process with LDAPTLS_CACERT/LDAPTLS_CERT/LDAPTLS_KEY, and report whether the server saw a cert.
+        string buildDir = get_script_dir() + "/../build";
+        string prependLine = is_dir(buildDir) ? sprintf("%%prepend-module-path %y\n", realpath(buildDir)) : "";
+
+        code runChild = bool sub (bool sandboxed) {
+            Socket srv();
+            srv.bind("127.0.0.1:0", True);
+            srv.listen();
+            on_exit srv.close();
+            int port = srv.getSocketInfo().port;
+
+            srv.setCertificate(ReadOnlyFile::readTextFile(srvCert));
+            srv.setPrivateKey(ReadOnlyFile::readTextFile(srvKey));
+            srv.setSslCaLocations(caCert);
+            srv.setSslVerifyMode(SSL_VERIFY_PEER);
+            srv.captureRemoteCertificates(True);
+
+            Queue certSeen();
+            Counter done(1);
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = srv.acceptSSL(10s);
+                    on_exit peer.close();
+                    *SSLCertificate peerCert = peer.getRemoteCertificate();
+                    certSeen.push(exists peerCert);
+                    # Answer RootDSE so LdapClient::constructor() completes cleanly
+                    try {
+                        peer.recvBinary(1, 2s);
+                        peer.send(<300c02010165070a010004000400>, 2s);
+                    } catch () {
+                    }
+                } catch (hash<ExceptionInfo> ex) {
+                    certSeen.push(False);
+                }
+            }();
+
+            string childPath = td.path + (sandboxed ? "/child-sb.qr" : "/child-host.qr");
+            {
+                File f();
+                f.open2(childPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                if (sandboxed) {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "Program p(PO_NEW_STYLE);\n"
+                        "p.loadModule(\"openldap\");\n"
+                        "p.parse(\"%%modern\\nnothing sub go(int port) { LdapClient c(sprintf('ldaps://127.0.0.1:%%d', port), {'timeout': 5s}); }\", \"c\");\n"
+                        "SandboxManager sm();\n"
+                        "sm.setNetworkDefaultPolicy(True);\n"
+                        "sm.setFilesystemDefaultPolicy(True);\n"
+                        "p.setSandboxManager(sm);\n"
+                        "p.callFunction(\"go\", %d);\n"
+                        "print(\"OK\\n\");\n", prependLine, port));
+                } else {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "LdapClient c(sprintf('ldaps://127.0.0.1:%%d', %d), {'timeout': 5s});\n"
+                        "print(\"OK\\n\");\n", prependLine, port));
+                }
+            }
+
+            string cmd = sprintf("LDAPTLS_CACERT=%y LDAPTLS_CERT=%y LDAPTLS_KEY=%y LDAPTLS_REQCERT=demand "
+                "%y --enable-debug %y", caCert, cliCert, cliKey, QORE_ARGV[0], childPath);
+            int childRc;
+            string out = backquote(cmd, \childRc);
+            done.waitForZero(10s);
+            assertEq(0, childRc, sprintf("child (sandboxed=%y) exited 0 (out=%y)", sandboxed, out));
+            assertEq("OK\n", out, sprintf("child (sandboxed=%y) connected with verified server cert", sandboxed));
+            return certSeen.get(5s);
+        };
+
+        assertTrue(runChild(False), "unsandboxed child offers process LDAPTLS_CERT");
+        assertFalse(runChild(True), "sandboxed child offers NO client certificate to ldaps:// server");
+
+        # Also test RFC 4516 wrapper prefixes (URL:ldaps:// and <ldaps://...>) that libldap skip_url_prefix() accepts
+        foreach string fmt in (("URL:ldaps://127.0.0.1:%d", "<ldaps://127.0.0.1:%d>")) {
+            Socket srv();
+            srv.bind("127.0.0.1:0", True);
+            srv.listen();
+            on_exit srv.close();
+            int port = srv.getSocketInfo().port;
+
+            srv.setCertificate(ReadOnlyFile::readTextFile(srvCert));
+            srv.setPrivateKey(ReadOnlyFile::readTextFile(srvKey));
+            srv.setSslCaLocations(caCert);
+            srv.setSslVerifyMode(SSL_VERIFY_PEER);
+            srv.captureRemoteCertificates(True);
+
+            Queue certSeen();
+            Counter done(1);
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = srv.acceptSSL(10s);
+                    on_exit peer.close();
+                    certSeen.push(exists peer.getRemoteCertificate());
+                    try {
+                        peer.recvBinary(1, 2s);
+                        peer.send(<300c02010165070a010004000400>, 2s);
+                    } catch () {}
+                } catch () {
+                    certSeen.push(False);
+                }
+            }();
+
+            string uri = sprintf(fmt, port);
+            string childPath = td.path + "/child-wrap.qr";
+            {
+                File f();
+                f.open2(childPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                    "Program p(PO_NEW_STYLE);\n"
+                    "p.loadModule(\"openldap\");\n"
+                    "p.parse(\"%%modern\\nnothing sub go(string u) { LdapClient c(u, {'timeout': 5s}); }\", \"c\");\n"
+                    "SandboxManager sm();\n"
+                    "sm.setNetworkDefaultPolicy(True);\n"
+                    "sm.setFilesystemDefaultPolicy(True);\n"
+                    "p.setSandboxManager(sm);\n"
+                    "p.callFunction(\"go\", %y);\n"
+                    "print(\"OK\\n\");\n", prependLine, uri));
+            }
+            int childRc;
+            string out = backquote(sprintf("LDAPTLS_CACERT=%y LDAPTLS_CERT=%y LDAPTLS_KEY=%y LDAPTLS_REQCERT=demand "
+                "%y --enable-debug %y 2>&1", caCert, cliCert, cliKey, QORE_ARGV[0], childPath), \childRc);
+            done.waitForZero(10s);
+            assertEq(0, childRc, sprintf("wrapped URI %y child exited 0 (out=%y)", fmt, out));
+            assertEq("OK\n", out, sprintf("wrapped URI %y child connected", fmt));
+            assertFalse(certSeen.get(5s), sprintf("sandboxed child with %y offers NO client certificate", fmt));
+        }
+    }
+
+    missingCaCertTest() {
+        TmpDir td("openldap-missing-ca-");
+        string missingCa = td.path + "/does-not-exist-ca.pem";
+        string prependLine = getPrependLine();
+
+        # 1. Plain ldap:// with nonexistent LDAPTLS_CACERT must connect cleanly
+        Socket plainSrv();
+        plainSrv.bind("127.0.0.1:0", True);
+        plainSrv.listen();
+        on_exit plainSrv.close();
+        int plainPort = plainSrv.getSocketInfo().port;
+
+        Counter plainDone(1);
+        background sub () {
+            on_exit plainDone.dec();
+            try {
+                Socket peer = plainSrv.accept(10s);
+                on_exit peer.close();
+                binary msg = readBerMessage(peer, 5s);
+                binary id = msg.substr(0, 2 + msg[1]);
+                peer.send(ber(0x30, id + ber(0x65, <0a010004000400>)), 2s);
+                try { peer.recvBinary(1, 2s); } catch () {}
+            } catch () {}
+        }();
+
+        string plainChild = td.path + "/plain.qr";
+        {
+            File f();
+            f.open2(plainChild, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                "Program p(PO_NEW_STYLE);\n"
+                "p.loadModule(\"openldap\");\n"
+                "p.parse(\"%%modern\\nnothing sub go(int port) { LdapClient c(sprintf('ldap://127.0.0.1:%%d', port), {'timeout': 5s}); }\", \"c\");\n"
+                "SandboxManager sm();\n"
+                "sm.setNetworkDefaultPolicy(True);\n"
+                "sm.setFilesystemDefaultPolicy(True);\n"
+                "p.setSandboxManager(sm);\n"
+                "p.callFunction(\"go\", %d);\n"
+                "print(\"OK\\n\");\n", prependLine, plainPort));
+        }
+
+        int rc;
+        string out = backquote(sprintf("LDAPTLS_CACERT=%y LDAPTLS_REQCERT=demand %y --enable-debug %y 2>&1",
+            missingCa, QORE_ARGV[0], plainChild), \rc);
+        plainDone.waitForZero(10s);
+        assertEq(0, rc, sprintf("plain ldap:// with missing LDAPTLS_CACERT exited 0 (out=%y)", out));
+        assertEq("OK\n", out, "plain ldap:// with missing LDAPTLS_CACERT connected");
+
+        # 2. ldaps:// with nonexistent LDAPTLS_CACERT must be refused with LDAP-ERROR
+        Socket tlsSrv();
+        tlsSrv.bind("127.0.0.1:0", True);
+        tlsSrv.listen();
+        on_exit tlsSrv.close();
+        int tlsPort = tlsSrv.getSocketInfo().port;
+
+        string tlsChild = td.path + "/ldaps.qr";
+        {
+            File f();
+            f.open2(tlsChild, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                "Program p(PO_NEW_STYLE);\n"
+                "p.loadModule(\"openldap\");\n"
+                "p.parse(\"%%modern\\nstring sub go(int port) { try { LdapClient c(sprintf('ldaps://127.0.0.1:%%d', port), {'timeout': 5s}); return 'CONNECTED'; } catch (hash<ExceptionInfo> ex) { return ex.err; } }\", \"c\");\n"
+                "SandboxManager sm();\n"
+                "sm.setNetworkDefaultPolicy(True);\n"
+                "sm.setFilesystemDefaultPolicy(True);\n"
+                "p.setSandboxManager(sm);\n"
+                "printf(\"%%s\\n\", p.callFunction(\"go\", %d));\n", prependLine, tlsPort));
+        }
+
+        out = backquote(sprintf("LDAPTLS_CACERT=%y LDAPTLS_REQCERT=demand %y --enable-debug %y 2>&1",
+            missingCa, QORE_ARGV[0], tlsChild), \rc);
+        assertEq(0, rc, sprintf("ldaps:// with missing LDAPTLS_CACERT child exited 0 (out=%y)", out));
+        assertEq("LDAP-ERROR\n", out, "ldaps:// with missing LDAPTLS_CACERT refused with LDAP-ERROR");
+    }
+
+    startTlsAndReferralClientCertTest() {
+        int opensslRc;
+        backquote("command -v openssl", \opensslRc);
+        if (opensslRc != 0) {
+            testSkip("openssl CLI not available");
+        }
+
+        TmpDir td("openldap-starttls-ref-");
+        string caKey = td.path + "/ca.key";
+        string caCert = td.path + "/ca.crt";
+        string srvKey = td.path + "/srv.key";
+        string srvCsr = td.path + "/srv.csr";
+        string srvCert = td.path + "/srv.crt";
+        string srvExt = td.path + "/srv.ext";
+        string cliKey = td.path + "/cli.key";
+        string cliCsr = td.path + "/cli.csr";
+        string cliCert = td.path + "/cli.crt";
+        {
+            File f();
+            f.open2(srvExt, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write("subjectAltName=IP:127.0.0.1\n");
+        }
+        int rc;
+        backquote(sprintf("openssl req -x509 -newkey rsa:2048 -nodes -keyout %y -out %y -days 1 "
+            "-subj '/CN=Test LDAP CA' -addext 'basicConstraints=critical,CA:TRUE' 2>&1", caKey, caCert), \rc);
+        assertEq(0, rc, "generated test CA");
+        backquote(sprintf("openssl req -newkey rsa:2048 -nodes -keyout %y -out %y -subj '/CN=127.0.0.1' 2>&1 && "
+            "openssl x509 -req -in %y -CA %y -CAkey %y -CAcreateserial -out %y -days 1 -extfile %y 2>&1",
+            srvKey, srvCsr, srvCsr, caCert, caKey, srvCert, srvExt), \rc);
+        assertEq(0, rc, "generated server cert");
+        backquote(sprintf("openssl req -newkey rsa:2048 -nodes -keyout %y -out %y -subj '/CN=invented-client' 2>&1 && "
+            "openssl x509 -req -in %y -CA %y -CAkey %y -CAcreateserial -out %y -days 1 2>&1",
+            cliKey, cliCsr, cliCsr, caCert, caKey, cliCert), \rc);
+        assertEq(0, rc, "generated invented client cert");
+
+        string prependLine = getPrependLine();
+
+        # A. STARTTLS: unsandboxed offers LDAPTLS_CERT, sandboxed offers NO client cert
+        code runStartTls = bool sub (bool sandboxed) {
+            Socket srv();
+            srv.bind("127.0.0.1:0", True);
+            srv.listen();
+            on_exit srv.close();
+            int port = srv.getSocketInfo().port;
+
+            Queue certSeen();
+            Counter done(1);
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = srv.accept(10s);
+                    on_exit peer.close();
+                    # 1. Read StartTLS ExtendedRequest (0x77)
+                    binary msg = readBerMessage(peer, 5s);
+                    binary id = msg.substr(0, 2 + msg[1]);
+                    # Reply ExtendedResponse (0x78) success
+                    peer.send(ber(0x30, id + ber(0x78, <0a010004000400>)), 2s);
+                    # 2. Upgrade to TLS requesting client certificate
+                    peer.setCertificate(ReadOnlyFile::readTextFile(srvCert));
+                    peer.setPrivateKey(ReadOnlyFile::readTextFile(srvKey));
+                    peer.setSslCaLocations(caCert);
+                    peer.setSslVerifyMode(SSL_VERIFY_PEER);
+                    peer.captureRemoteCertificates(True);
+                    peer.upgradeServerToSSL(10s);
+                    certSeen.push(exists peer.getRemoteCertificate());
+                    try { peer.recvBinary(1, 2s); } catch () {}
+                } catch () {
+                    certSeen.push(False);
+                }
+            }();
+
+            string childPath = td.path + (sandboxed ? "/stls-sb.qr" : "/stls-host.qr");
+            {
+                File f();
+                f.open2(childPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                if (sandboxed) {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "Program p(PO_NEW_STYLE);\n"
+                        "p.loadModule(\"openldap\");\n"
+                        "p.parse(\"%%modern\\nnothing sub go(int port) { LdapClient c(sprintf('ldap://127.0.0.1:%%d', port), {'starttls': True, 'timeout': 5s}); }\", \"c\");\n"
+                        "SandboxManager sm();\n"
+                        "sm.setNetworkDefaultPolicy(True);\n"
+                        "sm.setFilesystemDefaultPolicy(True);\n"
+                        "p.setSandboxManager(sm);\n"
+                        "p.callFunction(\"go\", %d);\n"
+                        "print(\"OK\\n\");\n", prependLine, port));
+                } else {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "LdapClient c(sprintf('ldap://127.0.0.1:%%d', %d), {'starttls': True, 'timeout': 5s});\n"
+                        "print(\"OK\\n\");\n", prependLine, port));
+                }
+            }
+
+            int childRc;
+            string out = backquote(sprintf("LDAPTLS_CACERT=%y LDAPTLS_CERT=%y LDAPTLS_KEY=%y LDAPTLS_REQCERT=demand "
+                "%y --enable-debug %y 2>&1", caCert, cliCert, cliKey, QORE_ARGV[0], childPath), \childRc);
+            done.waitForZero(10s);
+            assertEq(0, childRc, sprintf("STARTTLS child (sandboxed=%y) exited 0 (out=%y)", sandboxed, out));
+            assertEq("OK\n", out, sprintf("STARTTLS child (sandboxed=%y) connected", sandboxed));
+            return certSeen.get(5s);
+        };
+
+        assertTrue(runStartTls(False), "unsandboxed STARTTLS child offers process LDAPTLS_CERT");
+        assertFalse(runStartTls(True), "sandboxed STARTTLS child offers NO client certificate");
+
+        # A2. First URI with StartTLS / X-StartTLS URL extensions: sandboxed offers NO client cert
+        foreach string ext in (("StartTLS", "X-StartTLS")) {
+            Socket srv();
+            srv.bind("127.0.0.1:0", True);
+            srv.listen();
+            on_exit srv.close();
+            int port = srv.getSocketInfo().port;
+
+            Queue certSeen();
+            Counter done(1);
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = srv.accept(10s);
+                    on_exit peer.close();
+                    # 1. StartTLS ExtendedRequest (0x77) -> ExtendedResponse (0x78) success
+                    binary msg1 = readBerMessage(peer, 5s);
+                    binary id1 = msg1.substr(0, 2 + msg1[1]);
+                    peer.send(ber(0x30, id1 + ber(0x78, <0a010004000400>)), 2s);
+                    # 2. Upgrade to TLS requesting client certificate
+                    peer.setCertificate(ReadOnlyFile::readTextFile(srvCert));
+                    peer.setPrivateKey(ReadOnlyFile::readTextFile(srvKey));
+                    peer.setSslCaLocations(caCert);
+                    peer.setSslVerifyMode(SSL_VERIFY_PEER);
+                    peer.captureRemoteCertificates(True);
+                    peer.upgradeServerToSSL(10s);
+                    certSeen.push(exists peer.getRemoteCertificate());
+                    # 3. Answer RootDSE search over TLS
+                    binary msg2 = readBerMessage(peer, 5s);
+                    binary id2 = msg2.substr(0, 2 + msg2[1]);
+                    peer.send(ber(0x30, id2 + ber(0x65, <0a010004000400>)), 2s);
+                    try { peer.recvBinary(1, 2s); } catch () {}
+                } catch () {
+                    certSeen.push(False);
+                }
+            }();
+
+            string uri = sprintf("ldap://127.0.0.1:%d/????%s", port, ext);
+            string childPath = td.path + "/stls-ext-" + ext + ".qr";
+            {
+                File f();
+                f.open2(childPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                    "Program p(PO_NEW_STYLE);\n"
+                    "p.loadModule(\"openldap\");\n"
+                    "p.parse(\"%%modern\\nnothing sub go(string u) { LdapClient c(u, {'timeout': 5s}); }\", \"c\");\n"
+                    "SandboxManager sm();\n"
+                    "sm.setNetworkDefaultPolicy(True);\n"
+                    "sm.setFilesystemDefaultPolicy(True);\n"
+                    "p.setSandboxManager(sm);\n"
+                    "p.callFunction(\"go\", %y);\n"
+                    "print(\"OK\\n\");\n", prependLine, uri));
+            }
+            int childRc;
+            string out = backquote(sprintf("LDAPTLS_CACERT=%y LDAPTLS_CERT=%y LDAPTLS_KEY=%y LDAPTLS_REQCERT=demand "
+                "%y --enable-debug %y 2>&1", caCert, cliCert, cliKey, QORE_ARGV[0], childPath), \childRc);
+            done.waitForZero(10s);
+            assertEq(0, childRc, sprintf("first URI %s extension child exited 0 (out=%y)", ext, out));
+            assertEq("OK\n", out, sprintf("first URI %s extension child connected", ext));
+            assertFalse(certSeen.get(5s), sprintf("sandboxed child with first URI ????%s offers NO client cert", ext));
+        }
+
+        # B. Plain ldap:// -> ldaps:// referral: unsandboxed offers LDAPTLS_CERT on referral,
+        #    sandboxed builds per-session TLS lazily and offers NO client cert on referral
+        code runReferral = bool sub (bool sandboxed) {
+            Socket refSrv();
+            refSrv.bind("127.0.0.1:0", True);
+            refSrv.listen();
+            on_exit refSrv.close();
+            int refPort = refSrv.getSocketInfo().port;
+            refSrv.setCertificate(ReadOnlyFile::readTextFile(srvCert));
+            refSrv.setPrivateKey(ReadOnlyFile::readTextFile(srvKey));
+            refSrv.setSslCaLocations(caCert);
+            refSrv.setSslVerifyMode(SSL_VERIFY_PEER);
+            refSrv.captureRemoteCertificates(True);
+
+            Socket plainSrv();
+            plainSrv.bind("127.0.0.1:0", True);
+            plainSrv.listen();
+            on_exit plainSrv.close();
+            int plainPort = plainSrv.getSocketInfo().port;
+
+            Queue certSeen();
+            Counter done(2);
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = refSrv.acceptSSL(10s);
+                    on_exit peer.close();
+                    certSeen.push(exists peer.getRemoteCertificate());
+                    while (True) {
+                        binary msg = readBerMessage(peer, 5s);
+                        binary id = msg.substr(0, 2 + msg[1]);
+                        int op = msg[id.size()];
+                        if (op == 0x60) { # BindRequest
+                            peer.send(ber(0x30, id + ber(0x61, <0a010004000400>)), 2s);
+                        } else if (op == 0x63) { # SearchRequest
+                            peer.send(ber(0x30, id + ber(0x65, <0a010004000400>)), 2s);
+                        } else {
+                            break;
+                        }
+                    }
+                } catch () {
+                    certSeen.push(False);
+                }
+            }();
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = plainSrv.accept(10s);
+                    on_exit peer.close();
+                    # 1. RootDSE search -> SearchResultDone
+                    binary msg1 = readBerMessage(peer, 5s);
+                    binary id1 = msg1.substr(0, 2 + msg1[1]);
+                    peer.send(ber(0x30, id1 + ber(0x65, <0a010004000400>)), 2s);
+                    # 2. dc=test search -> SearchResultReference (0x73) to ldaps:// + SearchResultDone
+                    binary msg2 = readBerMessage(peer, 5s);
+                    binary id2 = msg2.substr(0, 2 + msg2[1]);
+                    string refUri = sprintf("ldaps://127.0.0.1:%d/dc=test", refPort);
+                    peer.send(ber(0x30, id2 + ber(0x73, ber(0x04, refUri.toBinary()))), 2s);
+                    peer.send(ber(0x30, id2 + ber(0x65, <0a010004000400>)), 2s);
+                    try { peer.recvBinary(1, 2s); } catch () {}
+                } catch () {}
+            }();
+
+            string childPath = td.path + (sandboxed ? "/ref-sb.qr" : "/ref-host.qr");
+            {
+                File f();
+                f.open2(childPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                if (sandboxed) {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "Program p(PO_NEW_STYLE);\n"
+                        "p.loadModule(\"openldap\");\n"
+                        "p.parse(\"%%modern\\nnothing sub go(int port) { LdapClient c(sprintf('ldap://127.0.0.1:%%d', port), {'timeout': 5s}); c.search({'base': 'dc=test', 'filter': '(objectClass=*)'}); }\", \"c\");\n"
+                        "SandboxManager sm();\n"
+                        "sm.setNetworkDefaultPolicy(True);\n"
+                        "sm.setFilesystemDefaultPolicy(True);\n"
+                        "p.setSandboxManager(sm);\n"
+                        "p.callFunction(\"go\", %d);\n"
+                        "print(\"OK\\n\");\n", prependLine, plainPort));
+                } else {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "LdapClient c(sprintf('ldap://127.0.0.1:%%d', %d), {'timeout': 5s});\n"
+                        "c.search({'base': 'dc=test', 'filter': '(objectClass=*)'});\n"
+                        "print(\"OK\\n\");\n", prependLine, plainPort));
+                }
+            }
+
+            int childRc;
+            string out = backquote(sprintf("LDAPTLS_CACERT=%y LDAPTLS_CERT=%y LDAPTLS_KEY=%y LDAPTLS_REQCERT=demand "
+                "%y --enable-debug %y 2>&1", caCert, cliCert, cliKey, QORE_ARGV[0], childPath), \childRc);
+            done.waitForZero(10s);
+            assertEq(0, childRc, sprintf("referral child (sandboxed=%y) exited 0 (out=%y)", sandboxed, out));
+            assertEq("OK\n", out, sprintf("referral child (sandboxed=%y) followed referral", sandboxed));
+            return certSeen.get(5s);
+        };
+
+        assertTrue(runReferral(False), "unsandboxed referral child offers process LDAPTLS_CERT");
+        assertFalse(runReferral(True), "sandboxed referral child offers NO client certificate on ldaps:// referral");
+
+        # C. Plain ldap:// -> ldap://...????X-StartTLS referral: sandboxed offers NO client cert
+        {
+            Socket refSrv();
+            refSrv.bind("127.0.0.1:0", True);
+            refSrv.listen();
+            on_exit refSrv.close();
+            int refPort = refSrv.getSocketInfo().port;
+
+            Socket plainSrv();
+            plainSrv.bind("127.0.0.1:0", True);
+            plainSrv.listen();
+            on_exit plainSrv.close();
+            int plainPort = plainSrv.getSocketInfo().port;
+
+            Queue certSeen();
+            Counter done(2);
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = refSrv.accept(10s);
+                    on_exit peer.close();
+                    # 1. StartTLS ExtendedRequest (0x77) -> ExtendedResponse (0x78)
+                    binary msg1 = readBerMessage(peer, 5s);
+                    binary id1 = msg1.substr(0, 2 + msg1[1]);
+                    peer.send(ber(0x30, id1 + ber(0x78, <0a010004000400>)), 2s);
+                    # 2. Upgrade to TLS requesting client certificate
+                    peer.setCertificate(ReadOnlyFile::readTextFile(srvCert));
+                    peer.setPrivateKey(ReadOnlyFile::readTextFile(srvKey));
+                    peer.setSslCaLocations(caCert);
+                    peer.setSslVerifyMode(SSL_VERIFY_PEER);
+                    peer.captureRemoteCertificates(True);
+                    peer.upgradeServerToSSL(10s);
+                    certSeen.push(exists peer.getRemoteCertificate());
+                    while (True) {
+                        binary msg = readBerMessage(peer, 5s);
+                        binary id = msg.substr(0, 2 + msg[1]);
+                        int op = msg[id.size()];
+                        if (op == 0x60) {
+                            peer.send(ber(0x30, id + ber(0x61, <0a010004000400>)), 2s);
+                        } else if (op == 0x63) {
+                            peer.send(ber(0x30, id + ber(0x65, <0a010004000400>)), 2s);
+                        } else {
+                            break;
+                        }
+                    }
+                } catch () {
+                    certSeen.push(False);
+                }
+            }();
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = plainSrv.accept(10s);
+                    on_exit peer.close();
+                    binary msg1 = readBerMessage(peer, 5s);
+                    binary id1 = msg1.substr(0, 2 + msg1[1]);
+                    peer.send(ber(0x30, id1 + ber(0x65, <0a010004000400>)), 2s);
+                    binary msg2 = readBerMessage(peer, 5s);
+                    binary id2 = msg2.substr(0, 2 + msg2[1]);
+                    string refUri = sprintf("ldap://127.0.0.1:%d/dc=test????X-StartTLS", refPort);
+                    peer.send(ber(0x30, id2 + ber(0x73, ber(0x04, refUri.toBinary()))), 2s);
+                    peer.send(ber(0x30, id2 + ber(0x65, <0a010004000400>)), 2s);
+                    try { peer.recvBinary(1, 2s); } catch () {}
+                } catch () {}
+            }();
+
+            string childPath = td.path + "/ref-xstarttls-sb.qr";
+            {
+                File f();
+                f.open2(childPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                    "Program p(PO_NEW_STYLE);\n"
+                    "p.loadModule(\"openldap\");\n"
+                    "p.parse(\"%%modern\\nnothing sub go(int port) { LdapClient c(sprintf('ldap://127.0.0.1:%%d', port), {'timeout': 5s}); c.search({'base': 'dc=test', 'filter': '(objectClass=*)'}); }\", \"c\");\n"
+                    "SandboxManager sm();\n"
+                    "sm.setNetworkDefaultPolicy(True);\n"
+                    "sm.setFilesystemDefaultPolicy(True);\n"
+                    "p.setSandboxManager(sm);\n"
+                    "p.callFunction(\"go\", %d);\n"
+                    "print(\"OK\\n\");\n", prependLine, plainPort));
+            }
+            int childRc;
+            string out = backquote(sprintf("LDAPTLS_CACERT=%y LDAPTLS_CERT=%y LDAPTLS_KEY=%y LDAPTLS_REQCERT=demand "
+                "%y --enable-debug %y 2>&1", caCert, cliCert, cliKey, QORE_ARGV[0], childPath), \childRc);
+            done.waitForZero(10s);
+            assertEq(0, childRc, sprintf("X-StartTLS referral child exited 0 (out=%y)", out));
+            assertEq("OK\n", out, "X-StartTLS referral child followed referral");
+            assertFalse(certSeen.get(5s), "sandboxed child offers NO client cert on X-StartTLS referral");
+        }
+    }
+
+    globalCrlTest() {
+        int opensslRc;
+        backquote("command -v openssl", \opensslRc);
+        if (opensslRc != 0) {
+            testSkip("openssl CLI not available");
+        }
+
+        TmpDir td("openldap-crl-");
+        string caDir = td.path + "/ca";
+        mkdir(caDir, 0700);
+        mkdir(caDir + "/newcerts", 0700);
+        {
+            File f();
+            f.open2(caDir + "/index.txt", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            File s();
+            s.open2(caDir + "/serial", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            s.write("1000\n");
+            File crlnum();
+            crlnum.open2(caDir + "/crlnumber", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            crlnum.write("1000\n");
+            File cnf();
+            cnf.open2(caDir + "/openssl.cnf", O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            cnf.write(sprintf("[ca]\ndefault_ca = CA_default\n"
+                "[CA_default]\ndir = %s\ndatabase = $dir/index.txt\nnew_certs_dir = $dir/newcerts\n"
+                "certificate = $dir/ca.crt\nprivate_key = $dir/ca.key\nserial = $dir/serial\n"
+                "crlnumber = $dir/crlnumber\ndefault_md = sha256\ndefault_days = 1\ndefault_crl_days = 1\n"
+                "unique_subject = no\n"
+                "policy = policy_any\nx509_extensions = v3_srv\n"
+                "[policy_any]\ncommonName = supplied\n"
+                "[v3_srv]\nsubjectAltName = IP:127.0.0.1\n", caDir));
+        }
+
+        string caKey = caDir + "/ca.key";
+        string caCert = caDir + "/ca.crt";
+        string revKey = td.path + "/rev.key";
+        string revCsr = td.path + "/rev.csr";
+        string revCert = td.path + "/rev.crt";
+        string goodKey = td.path + "/good.key";
+        string goodCsr = td.path + "/good.csr";
+        string goodCert = td.path + "/good.crt";
+        string crlFile = td.path + "/ca.crl";
+        string caPlusCrl = td.path + "/ca-and-crl.pem";
+
+        int rc;
+        backquote(sprintf("openssl req -x509 -newkey rsa:2048 -nodes -keyout %y -out %y -days 1 "
+            "-subj '/CN=Test CRL CA' -addext 'basicConstraints=critical,CA:TRUE' 2>&1", caKey, caCert), \rc);
+        assertEq(0, rc, "generated CRL test CA");
+        backquote(sprintf("openssl req -newkey rsa:2048 -nodes -keyout %y -out %y -subj '/CN=127.0.0.1' 2>&1 && "
+            "openssl ca -batch -config %y -in %y -out %y 2>&1",
+            revKey, revCsr, caDir + "/openssl.cnf", revCsr, revCert), \rc);
+        assertEq(0, rc, "issued cert to be revoked");
+        backquote(sprintf("openssl req -newkey rsa:2048 -nodes -keyout %y -out %y -subj '/CN=127.0.0.1' 2>&1 && "
+            "openssl ca -batch -config %y -in %y -out %y 2>&1",
+            goodKey, goodCsr, caDir + "/openssl.cnf", goodCsr, goodCert), \rc);
+        assertEq(0, rc, "issued valid cert");
+        backquote(sprintf("openssl ca -batch -config %y -revoke %y 2>&1 && "
+            "openssl ca -batch -config %y -gencrl -out %y 2>&1",
+            caDir + "/openssl.cnf", revCert, caDir + "/openssl.cnf", crlFile), \rc);
+        assertEq(0, rc, "revoked cert and generated CRL");
+        {
+            File f();
+            f.open2(caPlusCrl, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+            f.write(ReadOnlyFile::readTextFile(caCert) + "\n" + ReadOnlyFile::readTextFile(crlFile));
+        }
+
+        string prependLine = getPrependLine();
+        code tryConnect = string sub (bool sandboxed, string certPath, string keyPath, string envPrefix) {
+            Socket srv();
+            srv.bind("127.0.0.1:0", True);
+            srv.listen();
+            on_exit srv.close();
+            int port = srv.getSocketInfo().port;
+            srv.setCertificate(ReadOnlyFile::readTextFile(certPath));
+            srv.setPrivateKey(ReadOnlyFile::readTextFile(keyPath));
+
+            Counter done(1);
+            background sub () {
+                on_exit done.dec();
+                try {
+                    Socket peer = srv.acceptSSL(10s);
+                    on_exit peer.close();
+                    binary msg = readBerMessage(peer, 3s);
+                    binary id = msg.substr(0, 2 + msg[1]);
+                    peer.send(ber(0x30, id + ber(0x65, <0a010004000400>)), 2s);
+                    try { peer.recvBinary(1, 2s); } catch () {}
+                } catch () {}
+            }();
+
+            string childPath = td.path + (sandboxed ? "/crl-sb.qr" : "/crl-host.qr");
+            {
+                File f();
+                f.open2(childPath, O_CREAT | O_WRONLY | O_TRUNC, 0600);
+                if (sandboxed) {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "Program p(PO_NEW_STYLE);\n"
+                        "p.loadModule(\"openldap\");\n"
+                        "p.parse(\"%%modern\\nstring sub go(int port) { try { LdapClient c(sprintf('ldaps://127.0.0.1:%%d', port), {'timeout': 5s}); return 'OK'; } catch (hash<ExceptionInfo> ex) { return ex.err; } }\", \"c\");\n"
+                        "SandboxManager sm();\n"
+                        "sm.setNetworkDefaultPolicy(True);\n"
+                        "sm.setFilesystemDefaultPolicy(True);\n"
+                        "p.setSandboxManager(sm);\n"
+                        "printf(\"%%s\\n\", p.callFunction(\"go\", %d));\n", prependLine, port));
+                } else {
+                    f.write(sprintf("%%modern\n%%no-child-restrictions\n%s%%requires openldap\n"
+                        "try { LdapClient c(sprintf('ldaps://127.0.0.1:%%d', %d), {'timeout': 5s}); print(\"OK\\n\"); } "
+                        "catch (hash<ExceptionInfo> ex) { printf(\"%%s\\n\", ex.err); }\n", prependLine, port));
+                }
+            }
+
+            int childRc;
+            string out = trim(backquote(sprintf("%s %y --enable-debug %y 2>&1",
+                envPrefix, QORE_ARGV[0], childPath), \childRc));
+            srv.close();
+            done.waitForZero(10s);
+            assertEq(0, childRc, sprintf("CRL child (sandboxed=%y) exited 0 (out=%y)", sandboxed, out));
+            return out;
+        };
+
+        # 1. If the linked libldap supports LDAPTLS_CRLFILE (GnuTLS builds), sandboxed must enforce it too
+        string crlFileEnv = sprintf("LDAPTLS_CACERT=%y LDAPTLS_CRLFILE=%y LDAPTLS_REQCERT=demand", caCert, crlFile);
+        if (tryConnect(False, revCert, revKey, crlFileEnv) == "LDAP-ERROR") {
+            assertEq("LDAP-ERROR", tryConnect(True, revCert, revKey, crlFileEnv),
+                "sandboxed child rejects revoked cert under LDAPTLS_CRLFILE");
+            assertEq("OK", tryConnect(True, goodCert, goodKey, crlFileEnv),
+                "sandboxed child accepts valid cert under LDAPTLS_CRLFILE");
+        }
+
+        # 2. If the linked libldap supports LDAPTLS_CRLCHECK=peer with CA+CRL bundle (OpenSSL builds),
+        #    sandboxed must enforce it too
+        string crlCheckEnv = sprintf("LDAPTLS_CACERT=%y LDAPTLS_CRLCHECK=peer LDAPTLS_REQCERT=demand", caPlusCrl);
+        if (tryConnect(False, revCert, revKey, crlCheckEnv) == "LDAP-ERROR") {
+            assertEq("LDAP-ERROR", tryConnect(True, revCert, revKey, crlCheckEnv),
+                "sandboxed child rejects revoked cert under LDAPTLS_CRLCHECK=peer");
+            assertEq("OK", tryConnect(True, goodCert, goodKey, crlCheckEnv),
+                "sandboxed child accepts valid cert under LDAPTLS_CRLCHECK=peer");
+        }
+    }
+
+    hostAndParseOptionsOnlyTest() {
+        foreach string kind in (("host", "po-only")) {
+            Program p = makeProgram(kind);
+            *string err;
+            try {
+                p.callFunction("open_uri", "");
+            } catch (hash<ExceptionInfo> ex) {
+                err = ex.err;
+            }
+            assertNeq("LDAP-OPTION-ERROR", err,
+                sprintf("%s caller does not trigger sandbox empty-uri refusal", kind));
+        }
+    }
+
+    lentClientTest() {
+        Socket srv();
+        srv.bind("127.0.0.1:0", True);
+        srv.listen();
+        on_exit srv.close();
+        int port = srv.getSocketInfo().port;
+
+        Counter done(1);
+        background sub () {
+            on_exit done.dec();
+            try {
+                Socket peer = srv.accept(5s);
+                on_exit peer.close();
+                peer.recvBinary(1, 2s);
+                peer.send(<300c02010165070a010004000400>, 2s);
+                try { peer.recvBinary(1, 2s); } catch () {}
+            } catch () {
+            }
+        }();
+
+        LdapClient hostClient(sprintf("ldap://127.0.0.1:%d", port), {"timeout": 2s});
+        Program p = makeProgram("sandboxed");
+        assertFalse(p.callFunction("check_lent", hostClient), "lent host LdapClient keeps its session");
+        srv.close();
+        done.waitForZero(5s);
+    }
+}

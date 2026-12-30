@@ -28,6 +28,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 
@@ -43,9 +44,252 @@
 // the largest answer to a STARTTLS request that is read
 static constexpr size_t MAX_ANSWER = 65536;
 
-int QoreLdapReferrals::init(LDAP* ld, bool n_secure, int n_timeout_ms) {
+bool qore_ldap_uri_is_plain(const char* uri) {
+    if (!uri) {
+        return false;
+    }
+    const char* p = uri;
+    bool saw_word = false;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n' || *p == ',') {
+            ++p;
+        }
+        if (!*p) {
+            break;
+        }
+        saw_word = true;
+        const char* start = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n' && *p != ',') {
+            ++p;
+        }
+        size_t len = static_cast<size_t>(p - start);
+        bool plain_scheme = (len >= 7 && !strncasecmp(start, "ldap://", 7))
+            || (len >= 8 && !strncasecmp(start, "ldapi://", 8));
+        if (!plain_scheme || memchr(start, '?', len)) {
+            return false;
+        }
+    }
+    return saw_word;
+}
+
+int qore_ldap_configure_sandboxed_tls(LDAP* ld, std::string& err_desc) {
+    struct OptSpec {
+        int id;
+        const char* name;
+    };
+
+    // String TLS options: copy any global setting to the session and read it back to verify.
+    // Options not known to the linked libldap build (ldap_get_option(nullptr, ...) != LDAP_OPT_SUCCESS) are skipped.
+    static const OptSpec str_opts[] = {
+        {LDAP_OPT_X_TLS_CACERTFILE, "LDAP_OPT_X_TLS_CACERTFILE"},
+        {LDAP_OPT_X_TLS_CACERTDIR, "LDAP_OPT_X_TLS_CACERTDIR"},
+        {LDAP_OPT_X_TLS_CIPHER_SUITE, "LDAP_OPT_X_TLS_CIPHER_SUITE"},
+#ifdef LDAP_OPT_X_TLS_CRLFILE
+        {LDAP_OPT_X_TLS_CRLFILE, "LDAP_OPT_X_TLS_CRLFILE"},
+#endif
+#ifdef LDAP_OPT_X_TLS_ECNAME
+        {LDAP_OPT_X_TLS_ECNAME, "LDAP_OPT_X_TLS_ECNAME"},
+#endif
+#ifdef LDAP_OPT_X_TLS_PEERKEY_HASH
+        {LDAP_OPT_X_TLS_PEERKEY_HASH, "LDAP_OPT_X_TLS_PEERKEY_HASH"},
+#endif
+    };
+    for (const OptSpec& opt : str_opts) {
+        char* gval = nullptr;
+        if (ldap_get_option(nullptr, opt.id, &gval) != LDAP_OPT_SUCCESS) {
+            continue;
+        }
+        ON_BLOCK_EXIT([&]() {
+            if (gval) {
+                ldap_memfree(gval);
+            }
+        });
+        if (!gval) {
+            continue;
+        }
+        char* sval = nullptr;
+        bool matches = false;
+        if (ldap_get_option(ld, opt.id, &sval) == LDAP_OPT_SUCCESS) {
+            if (sval && !strcmp(gval, sval)) {
+                matches = true;
+            }
+            if (sval) {
+                ldap_memfree(sval);
+                sval = nullptr;
+            }
+        }
+        if (!matches) {
+            if (ldap_set_option(ld, opt.id, gval) != LDAP_OPT_SUCCESS) {
+                err_desc = std::string("failed to copy ") + opt.name + " to sandboxed LDAP session";
+                return -1;
+            }
+            if (ldap_get_option(ld, opt.id, &sval) != LDAP_OPT_SUCCESS) {
+                err_desc = std::string("failed to verify ") + opt.name + " on sandboxed LDAP session";
+                return -1;
+            }
+            ON_BLOCK_EXIT([&]() {
+                if (sval) {
+                    ldap_memfree(sval);
+                }
+            });
+            if (!sval || strcmp(gval, sval)) {
+                err_desc = std::string("session ") + opt.name + " does not match global TLS setting";
+                return -1;
+            }
+        }
+    }
+
+    // Integer TLS options: verify session matches global (copying if not already copied by ldap_create()).
+    static const OptSpec int_opts[] = {
+        {LDAP_OPT_X_TLS_REQUIRE_CERT, "LDAP_OPT_X_TLS_REQUIRE_CERT"},
+        {LDAP_OPT_X_TLS_PROTOCOL_MIN, "LDAP_OPT_X_TLS_PROTOCOL_MIN"},
+        {LDAP_OPT_X_TLS_CRLCHECK, "LDAP_OPT_X_TLS_CRLCHECK"},
+#ifdef LDAP_OPT_X_TLS_REQUIRE_SAN
+        {LDAP_OPT_X_TLS_REQUIRE_SAN, "LDAP_OPT_X_TLS_REQUIRE_SAN"},
+#endif
+#ifdef LDAP_OPT_X_TLS_PROTOCOL_MAX
+        {LDAP_OPT_X_TLS_PROTOCOL_MAX, "LDAP_OPT_X_TLS_PROTOCOL_MAX"},
+#endif
+    };
+    for (const OptSpec& opt : int_opts) {
+        int gval = 0;
+        if (ldap_get_option(nullptr, opt.id, &gval) != LDAP_OPT_SUCCESS) {
+            continue;
+        }
+        int sval = 0;
+        if (ldap_get_option(ld, opt.id, &sval) != LDAP_OPT_SUCCESS) {
+            err_desc = std::string("failed to read ") + opt.name + " on sandboxed LDAP session";
+            return -1;
+        }
+        if (sval != gval) {
+            if (ldap_set_option(ld, opt.id, &gval) != LDAP_OPT_SUCCESS) {
+                err_desc = std::string("failed to copy ") + opt.name + " to sandboxed LDAP session";
+                return -1;
+            }
+            if (ldap_get_option(ld, opt.id, &sval) != LDAP_OPT_SUCCESS || sval != gval) {
+                err_desc = std::string("session ") + opt.name + " does not match global TLS setting";
+                return -1;
+            }
+        }
+    }
+
+#ifdef LDAP_OPT_X_TLS_CACERT
+    // In-memory CA certificate (berval): copy if set globally and read back to verify.
+    {
+        struct berval gbv = {0, nullptr};
+        if (ldap_get_option(nullptr, LDAP_OPT_X_TLS_CACERT, &gbv) == LDAP_OPT_SUCCESS) {
+            ON_BLOCK_EXIT([&]() {
+                if (gbv.bv_val) {
+                    ldap_memfree(gbv.bv_val);
+                }
+            });
+            if (gbv.bv_len > 0 && gbv.bv_val) {
+                if (ldap_set_option(ld, LDAP_OPT_X_TLS_CACERT, &gbv) != LDAP_OPT_SUCCESS) {
+                    err_desc = "failed to copy LDAP_OPT_X_TLS_CACERT to sandboxed LDAP session";
+                    return -1;
+                }
+                struct berval sbv = {0, nullptr};
+                if (ldap_get_option(ld, LDAP_OPT_X_TLS_CACERT, &sbv) != LDAP_OPT_SUCCESS) {
+                    err_desc = "failed to verify LDAP_OPT_X_TLS_CACERT on sandboxed LDAP session";
+                    return -1;
+                }
+                ON_BLOCK_EXIT([&]() {
+                    if (sbv.bv_val) {
+                        ldap_memfree(sbv.bv_val);
+                    }
+                });
+                if (sbv.bv_len != gbv.bv_len || !sbv.bv_val || memcmp(sbv.bv_val, gbv.bv_val, gbv.bv_len)) {
+                    err_desc = "session LDAP_OPT_X_TLS_CACERT does not match global TLS setting";
+                    return -1;
+                }
+            }
+        }
+    }
+#endif
+
+    // Clear process-level client certificate and key paths and read back to verify cleared.
+    static const OptSpec clear_str_opts[] = {
+        {LDAP_OPT_X_TLS_CERTFILE, "LDAP_OPT_X_TLS_CERTFILE"},
+        {LDAP_OPT_X_TLS_KEYFILE, "LDAP_OPT_X_TLS_KEYFILE"},
+    };
+    for (const OptSpec& opt : clear_str_opts) {
+        if (ldap_set_option(ld, opt.id, nullptr) != LDAP_OPT_SUCCESS) {
+            err_desc = std::string("failed to clear ") + opt.name + " on sandboxed LDAP session";
+            return -1;
+        }
+        char* sval = nullptr;
+        if (ldap_get_option(ld, opt.id, &sval) != LDAP_OPT_SUCCESS) {
+            err_desc = std::string("failed to verify cleared ") + opt.name + " on sandboxed LDAP session";
+            return -1;
+        }
+        ON_BLOCK_EXIT([&]() {
+            if (sval) {
+                ldap_memfree(sval);
+            }
+        });
+        if (sval && *sval) {
+            err_desc = std::string("failed to clear ") + opt.name + " on sandboxed LDAP session";
+            return -1;
+        }
+    }
+
+#if defined(LDAP_OPT_X_TLS_CERT) || defined(LDAP_OPT_X_TLS_KEY)
+    static const OptSpec clear_bv_opts[] = {
+#ifdef LDAP_OPT_X_TLS_CERT
+        {LDAP_OPT_X_TLS_CERT, "LDAP_OPT_X_TLS_CERT"},
+#endif
+#ifdef LDAP_OPT_X_TLS_KEY
+        {LDAP_OPT_X_TLS_KEY, "LDAP_OPT_X_TLS_KEY"},
+#endif
+    };
+    for (const OptSpec& opt : clear_bv_opts) {
+        struct berval sbv = {0, nullptr};
+        if (ldap_get_option(ld, opt.id, &sbv) != LDAP_OPT_SUCCESS) {
+            continue;
+        }
+        bool has_val = sbv.bv_len > 0 && sbv.bv_val;
+        if (sbv.bv_val) {
+            ldap_memfree(sbv.bv_val);
+            sbv.bv_val = nullptr;
+            sbv.bv_len = 0;
+        }
+        if (has_val) {
+            struct berval empty = {0, nullptr};
+            if (ldap_set_option(ld, opt.id, &empty) != LDAP_OPT_SUCCESS) {
+                err_desc = std::string("failed to clear ") + opt.name + " on sandboxed LDAP session";
+                return -1;
+            }
+            if (ldap_get_option(ld, opt.id, &sbv) != LDAP_OPT_SUCCESS) {
+                err_desc = std::string("failed to verify cleared ") + opt.name + " on sandboxed LDAP session";
+                return -1;
+            }
+            bool still_set = sbv.bv_len > 0 && sbv.bv_val;
+            if (sbv.bv_val) {
+                ldap_memfree(sbv.bv_val);
+            }
+            if (still_set) {
+                err_desc = std::string("failed to clear ") + opt.name + " on sandboxed LDAP session";
+                return -1;
+            }
+        }
+    }
+#endif
+
+    // Build per-session TLS context (never fall back to the global context).
+    // Do not read LDAP_OPT_X_TLS_CTX back: libldap increments its reference count on get, which the module cannot drop.
+    int is_server = 0;
+    if (ldap_set_option(ld, LDAP_OPT_X_TLS_NEWCTX, &is_server) != LDAP_OPT_SUCCESS) {
+        err_desc = "failed to initialize per-session TLS context on sandboxed LDAP session";
+        return -1;
+    }
+    return 0;
+}
+
+int QoreLdapReferrals::init(LDAP* ld, bool n_secure, int n_timeout_ms, bool n_sandboxed, bool n_sandbox_tls_ready) {
     clear();
     secure = n_secure;
+    sandboxed = n_sandboxed;
+    sandbox_tls_ready = n_sandbox_tls_ready;
     timeout_ms = n_timeout_ms;
     if (secure) {
         // for every connection from now on
@@ -144,6 +388,16 @@ int QoreLdapReferrals::connected(LDAP* ld, Sockbuf* sb, LDAPURLDesc* srv, struct
         }
         if (self.checkAddress(srv, addr)) {
             return -1;
+        }
+        bool is_plain_scheme = srv->lud_scheme
+            && (!strcasecmp(srv->lud_scheme, "ldap") || !strcasecmp(srv->lud_scheme, "ldapi"));
+        bool has_any_ext = srv->lud_exts && srv->lud_exts[0];
+        if (self.sandboxed && !self.sandbox_tls_ready && (self.secure || !is_plain_scheme || has_any_ext)) {
+            std::string err_desc;
+            if (qore_ldap_configure_sandboxed_tls(ld, err_desc)) {
+                return self.refuse("LDAP-ERROR", err_desc);
+            }
+            self.sandbox_tls_ready = true;
         }
         if (!self.secure) {
             return 0;
