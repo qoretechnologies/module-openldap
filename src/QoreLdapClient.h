@@ -996,8 +996,34 @@ protected:
             return -1;
         }
 
+        bool sandboxed = false;
+        {
+            QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+            sandboxed = (bool)smh;
+        }
+        // Sandboxed callers must pass an explicit non-empty URI (do not fall back to ldap.conf or library defaults).
+        if (sandboxed && (!uri || uri->empty())) {
+            xsink->raiseException("LDAP-OPTION-ERROR",
+                "option 'uri' must be non-empty for sandboxed code");
+            return -1;
+        }
+
         if (checkLdapError(m, "ldap_initialize", ldap_initialize(&ldp, uri->getBuffer()), xsink))
             return -1;
+
+        // Give sandboxed sessions their own per-session TLS context with no process client certificate or key
+        // unless it is certain that no TLS follows (no starttls option, and every URL in uri begins with ldap:// or
+        // ldapi:// with no extension part); plain sessions defer this until a referral needs TLS.
+        bool sandbox_tls_ready = false;
+        if (sandboxed && (tls || !qore_ldap_uri_is_plain(uri->c_str()))) {
+            std::string err_desc;
+            if (qore_ldap_configure_sandboxed_tls(ldp, err_desc)) {
+                closeIntern();
+                xsink->raiseException("LDAP-ERROR", "%s", err_desc.c_str());
+                return -1;
+            }
+            sandbox_tls_ready = true;
+        }
 
         // set protocol version
         if (ldap_set_option(ldp, LDAP_OPT_PROTOCOL_VERSION, &prot)) {
@@ -1042,7 +1068,7 @@ protected:
         }
 
         // the connections that libldap opens from now on follow referrals
-        if (referrals.init(ldp, tls || ldap_tls_inplace(ldp), timeout_ms)) {
+        if (referrals.init(ldp, tls || ldap_tls_inplace(ldp), timeout_ms, sandboxed, sandbox_tls_ready)) {
             xsink->raiseException("LDAP-ERROR", "failed to set the options for referrals; ldap_set_option() failed");
             return -1;
         }
@@ -1431,6 +1457,51 @@ public:
         AutoLocker al(m);
         if (checkUseIntern("saslBind", xsink)) {
             return -1;
+        }
+
+        // Sandboxed callers may use only explicit-credential / anonymous SASL mechanisms (never GSSAPI or EXTERNAL,
+        // as no caller-supplied client certificate can be configured here and GSSAPI/EXTERNAL use process credentials).
+        {
+            QoreSandboxManagerHelper smh(QoreSandboxManagerHelper::Policy);
+            if (smh) {
+                static const char* const allowed_mechs[] = {
+                    "ANONYMOUS", "PLAIN", "CRAM-MD5", "DIGEST-MD5",
+                    "SCRAM-SHA-1", "SCRAM-SHA-256", "SCRAM-SHA-512", "OAUTHBEARER",
+                };
+                const char* p = mechstr->c_str();
+                bool saw_tok = false;
+                while (*p) {
+                    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') {
+                        ++p;
+                    }
+                    if (!*p) {
+                        break;
+                    }
+                    const char* start = p;
+                    while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') {
+                        ++p;
+                    }
+                    saw_tok = true;
+                    std::string tok(start, static_cast<size_t>(p - start));
+                    bool ok = false;
+                    for (const char* a : allowed_mechs) {
+                        if (!strcasecmp(tok.c_str(), a)) {
+                            ok = true;
+                            break;
+                        }
+                    }
+                    if (!ok) {
+                        xsink->raiseException("LDAP-SASL-BIND-ERROR",
+                            "option 'mechanism' value '%s' is not allowed for sandboxed code", tok.c_str());
+                        return -1;
+                    }
+                }
+                if (!saw_tok) {
+                    xsink->raiseException("LDAP-SASL-BIND-ERROR",
+                        "option 'mechanism' must be non-empty for sandboxed code");
+                    return -1;
+                }
+            }
         }
 
         // Check for interrupt before SASL bind

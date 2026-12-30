@@ -4,6 +4,20 @@
 
     @tableofcontents
 
+    @section openldap_rel210 openldap Module 2.1.0
+
+    @subsection openldap_rel210_fixes Security and Behavior Changes
+
+    - For code governed by a sandbox:
+      - @ref OpenLdap::LdapClient "LdapClient" requires an explicit non-empty URI (\c LDAP-OPTION-ERROR)
+      - TLS sessions (including \c ldaps://, \c STARTTLS, and referrals) use a per-session TLS context without
+        process-configured client certificate or key (\c TLS_CERT / \c TLS_KEY / \c LDAPTLS_CERT / \c LDAPTLS_KEY),
+        while preserving global CA and server verification settings
+      - @ref OpenLdap::LdapClient::saslBind() "LdapClient::saslBind()" allows only explicit-credential / anonymous
+        mechanisms (\c ANONYMOUS, \c PLAIN, \c CRAM-MD5, \c DIGEST-MD5, \c SCRAM-SHA-1, \c SCRAM-SHA-256,
+        \c SCRAM-SHA-512, \c OAUTHBEARER) and refuses other mechanisms such as \c GSSAPI and \c EXTERNAL with
+        \c LDAP-SASL-BIND-ERROR
+
     @section openldap_rel202 openldap Module 2.0.2
 
     @subsection openldap_rel202_features New Features

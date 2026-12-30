@@ -380,7 +380,7 @@ $ldap.saslBind(("mechanism": "DIGEST-MD5", "authcid": "user", "password": "secre
     @endcode
 
     @param options a hash of SASL bind parameters with the following keys:
-    - \c "mechanism": (required string) the SASL mechanism name (e.g., "GSSAPI", "DIGEST-MD5", "EXTERNAL", "PLAIN", "SCRAM-SHA-256")
+    - \c "mechanism": (required string) the SASL mechanism name (e.g., "GSSAPI", "DIGEST-MD5", "EXTERNAL", "PLAIN", "SCRAM-SHA-256"); for code governed by a sandbox, only explicit-credential / anonymous mechanisms (\c ANONYMOUS, \c PLAIN, \c CRAM-MD5, \c DIGEST-MD5, \c SCRAM-SHA-1, \c SCRAM-SHA-256, \c SCRAM-SHA-512, \c OAUTHBEARER) are allowed and others raise \c LDAP-SASL-BIND-ERROR
     - \c "authcid": (optional string) the authentication identity
     - \c "authzid": (optional string) the authorization identity (for proxy authorization)
     - \c "realm": (optional string) the SASL realm

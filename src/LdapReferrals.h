@@ -53,10 +53,13 @@ public:
     /** @param ld the session
         @param n_secure if the first connection uses TLS
         @param n_timeout_ms the time limit for the answer to the STARTTLS request
+        @param n_sandboxed if the session was opened by sandboxed code
+        @param n_sandbox_tls_ready if the per-session sandboxed TLS context has already been created on \a ld
 
         @return 0 for OK, -1 if an option could not be set
     */
-    DLLLOCAL int init(LDAP* ld, bool n_secure, int n_timeout_ms);
+    DLLLOCAL int init(LDAP* ld, bool n_secure, int n_timeout_ms, bool n_sandboxed = false,
+        bool n_sandbox_tls_ready = false);
 
     //! raises an exception if a referral of the operation was refused; to be called when the operation has ended
     /** @return 0 for OK, -1 if an exception was raised
@@ -105,6 +108,8 @@ private:
 
     struct ldap_conncb callbacks;
     bool secure = false;
+    bool sandboxed = false;
+    bool sandbox_tls_ready = false;
     int timeout_ms = 0;
     //! the connection that TLS is being started on, and the server
     Sockbuf* pending = nullptr;
@@ -121,5 +126,13 @@ private:
     //! there was no memory for the reason
     bool no_memory = false;
 };
+
+//! Configures a per-session TLS context on \a ld without process client certificate or key, copying all global
+//! TLS verification/CA/protocol/cipher/CRL settings and reading every option back to verify.
+DLLLOCAL int qore_ldap_configure_sandboxed_tls(LDAP* ld, std::string& err_desc);
+
+//! Returns true only when \a uri is non-empty and every whitespace/comma-separated URL begins with ldap:// or
+//! ldapi:// (any case) and has no query/extension part ('?').
+DLLLOCAL bool qore_ldap_uri_is_plain(const char* uri);
 
 #endif
