@@ -105,22 +105,28 @@ ${MODULE_SRC_DIR}/test/docker_test/check-loaded-modules.sh ${MODULE_SRC_DIR}/bui
 
 cd ${MODULE_SRC_DIR}/test
 QORE_BIN=$(which qore)
-su -c "${QORE_BIN} openldap.qtest -v" qore
-# no LDAP server is needed: loads the modules in a Program restricted like a Qorus interface
-su -c "${QORE_BIN} RestrictedProgramLoad.qtest -v" qore
-# no LDAP server is needed: a refused or incomplete search raises an exception (the test has its own small server)
-su -c "${QORE_BIN} SearchResult.qtest -v" qore
-su -c "${QORE_BIN} ResponseSize.qtest -v" qore
-# no LDAP server is needed: the module loads with any patch release of its OpenLDAP release series
-su -c "${QORE_BIN} LibraryVersion.qtest -v" qore
-su -c "${QORE_BIN} LibldapIsolation.qtest -v" qore
-# no LDAP server is needed: the "starttls" option (the test has its own small server)
-su -c "${QORE_BIN} StartTls.qtest -v" qore
-su -c "QORE_BIN=${QORE_BIN} sh oracle-load-order.sh" qore
-# no LDAP server is needed: LDAP connections are refused where the network or the filesystem is restricted
-su -c "${QORE_BIN} RestrictedNetwork.qtest -v" qore
+# run every *.qtest suite (LDAP server, offline/self-hosted server, sandbox, library-version, and isolation tests) plus oracle-load-order.sh
+failed=0
+count=0
+for test in *.qtest; do
+    [ -e "${test}" ] || continue
+    count=$((count + 1))
+    echo && echo "-- running ${test} --"
+    su -c "\"${QORE_BIN}\" \"${test}\" -v" qore || failed=1
+done
+if [ "${count}" -eq 0 ]; then
+    echo "no *.qtest files found in ${MODULE_SRC_DIR}/test" >&2
+    failed=1
+fi
+echo && echo "-- running oracle-load-order.sh --"
+su -c "QORE_BIN=${QORE_BIN} sh oracle-load-order.sh" qore || failed=1
 
 # ... and they still do once the tests have run
 ${MODULE_SRC_DIR}/test/docker_test/check-loaded-modules.sh ${MODULE_SRC_DIR}/build
+
+if [ "${failed}" -ne 0 ]; then
+    echo "one or more test suites failed" >&2
+    exit 1
+fi
 
 echo && echo "-- tests completed successfully --"
