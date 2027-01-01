@@ -1159,7 +1159,7 @@ public:
             return 0;
         }
         if (t == NT_STRING) {
-            const QoreStringNode* s = val.get<const QoreStringNode>();
+            QoreStringValueHelper s(val);
             const char* p = s->c_str();
             const char* end = p + s->size();
             while (p < end && isspace(static_cast<unsigned char>(*p))) {
