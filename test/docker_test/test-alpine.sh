@@ -18,6 +18,12 @@ if [ -z "${MODULE_SRC_DIR}" ]; then
 fi
 echo "export MODULE_SRC_DIR=${MODULE_SRC_DIR}" >> ${ENV_FILE}
 
+# the decisions of the CI itself are tested before anything is built
+python3 "${MODULE_SRC_DIR}/test/test_tree_tested.py"
+python3 "${MODULE_SRC_DIR}/test/test_ci_environment.py"
+# without the fingerprint of the image no tested tree can be reused; such an image ends the job here
+python3 "${MODULE_SRC_DIR}/test/docker_test/ci-environment.py"
+
 echo "export QORE_UID=1000" >> ${ENV_FILE}
 echo "export QORE_GID=1000" >> ${ENV_FILE}
 

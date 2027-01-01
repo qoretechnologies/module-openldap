@@ -5,20 +5,55 @@ default:
   interruptible: true
   tags:
     - k8s
+  before_script:
+    - . test/docker_test/tree-tested-skip.sh
 
 variables:
-  GITHUB_ORG: qoretechnologies
   REPO_NAME: module-openldap
 
-.platform-test:
-  stage: test
+# Reuse successful tests only for a develop push or an upstream-triggered develop
+# pipeline with an identical Git tree; each platform job also requires an identical
+# image fingerprint (ci-environment.txt, recorded by tree-tested-skip.sh).
+# Missing/incomplete API evidence retains both full platform jobs.
+tree-already-tested:
+  stage: .pre
+  image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  before_script: []
+  variables:
+    GIT_DEPTH: "3"
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "develop" && ($MODULE_PARENT_SOURCE == "push" || $MODULE_PARENT_SOURCE == "pipeline") && $QORE_CI_FORCE_FULL != "1"'
   script:
-    - CI_PIPELINE_SOURCE="$MODULE_PARENT_SOURCE" python3 test/docker_test/platform-ci.py
+    - python3 -B -W error test/docker_test/test_squash_head.py
+    - python3 test/docker_test/tree-already-tested.py
+  artifacts:
+    reports:
+      dotenv: tree-tested.env
 
 test-ubuntu:
-  extends: .platform-test
+  stage: test
+  needs:
+    - job: tree-already-tested
+      optional: true
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - ci-environment.txt
+  script:
+    - test/docker_test/test-ubuntu.sh
 
 test-alpine:
-  extends: .platform-test
+  stage: test
+  needs:
+    - job: tree-already-tested
+      optional: true
   image: $CI_REGISTRY/infrastructure/qore-test-base/qore-test-base:develop-alpine
+  artifacts:
+    when: always
+    expire_in: 14 days
+    paths:
+      - ci-environment.txt
+  script:
+    - test/docker_test/test-alpine.sh
