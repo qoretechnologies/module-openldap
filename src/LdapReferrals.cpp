@@ -469,11 +469,11 @@ int QoreLdapReferrals::checkAddress(const LDAPURLDesc* srv, const struct sockadd
     std::string desc;
     QoreValue v = xsink.getExceptionErr();
     if (v.getType() == NT_STRING) {
-        err = v.get<const QoreStringNode>()->c_str();
+        err = QoreStringValueHelper(v)->c_str();
     }
     v = xsink.getExceptionDesc();
     if (v.getType() == NT_STRING) {
-        desc = v.get<const QoreStringNode>()->c_str();
+        desc = QoreStringValueHelper(v)->c_str();
     }
     xsink.clear();
     return refuse(err.c_str(), desc);

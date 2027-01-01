@@ -41,6 +41,13 @@ class LdapResponseSizeTest inherits QUnit::Test {
         return new LdapClient(server.getUri(), {"binddn": "cn=dummy", "password": "dummy", "timeout": 10s} + opts);
     }
 
+    #! a string that %Qore keeps inside a value, if it is short enough and a debug build of %Qore is used
+    private static string shortString(string str) {
+        return str.size() <= 6 && exists_function("dbg_make_short_string")
+            ? call_function("dbg_make_short_string", str)
+            : str;
+    }
+
     testOptionValidation() {
         LdapClient ldap = makeClient();
         assertEq(0, ldap.getMaxResponseSize(), "default max_response_size is 0");
@@ -59,6 +66,14 @@ class LdapResponseSizeTest inherits QUnit::Test {
         # constructor option
         LdapClient ldap3 = makeClient({"max_response_size": "1024"});
         assertEq(1024, ldap3.getMaxResponseSize(), "constructor accepts base-10 string");
+
+        # strings that are made at run time, of each length around the longest string that is kept inside a value
+        for (int value = 1; value < 1000000000; value *= 10) {
+            ldap.setMaxResponseSize(shortString(sprintf("%d", value)));
+            assertEq(value, ldap.getMaxResponseSize());
+            assertEq(value, makeClient({"max_response_size": shortString(sprintf("%d", value))}).getMaxResponseSize());
+            assertThrows("LDAP-OPTION-ERROR", \ldap.setMaxResponseSize(), shortString(sprintf("%dx", value)));
+        }
 
         foreach auto bad in (-1, "-5", "", "   ", "12abc", "3.14", "0x10", "99999999999999999999999") {
             assertThrows("LDAP-OPTION-ERROR", sub () {
