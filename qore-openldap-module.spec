@@ -11,7 +11,7 @@
 %bcond_without tests
 %bcond_without docs
 Name: qore-openldap-module
-Version: 2.0.1
+Version: 2.1.1
 Release: 1%{?dist}
 Summary: LDAP, SASL and directory tools for Qore
 License: MIT
@@ -116,6 +116,9 @@ python3 -B -W error rpm/run-tests.py --build-dir "$PWD/build"
 %doc %{_docdir}/%{name}-doc/
 %endif
 %changelog
+* Fri Jan 01 2027 David Nichols <david@qore.org> - 2.1.1-1
+- Update to version 2.1.1: short strings are accepted in the max_response_size option.
+
 * Sun Dec 27 2026 David Nichols <david@qore.org> - 2.0.1-1
 - Update to version 2.0.1 (search result code checking, LdapHelper/LdapConnectionPool 1.0.1).
 - Strip trailing whitespace/newlines from LDAP server diagnostic messages.
